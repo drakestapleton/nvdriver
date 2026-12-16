@@ -134,6 +134,29 @@ fn scrub_vas_unretired(g: &Ga10xGpu) -> bool {
     g.scrub.vas_unretired
 }
 
+fn has_retained_resources(g: &Ga10xGpu) -> bool {
+    g.scrub.ring.live
+        || g.scrub.inst_pa != 0
+        || g.scrub.userd_pa != 0
+        || g.scrub.mthd_pa != 0
+        || g.scrub.chid != 0
+}
+
+/// Called from `ga10x_objects::retire_vas` (and global OOM quarantine clear) when a
+/// quarantined VAS root retires, so `CeScrubber` clears `vas_unretired` immediately and
+/// cannot later match an unrelated client that reuses the same physical root page.
+pub(crate) fn on_vas_retired(g: &mut Ga10xGpu, root: u64, space_id: u64) {
+    if g.scrub.vas_unretired
+        && (root == 0
+            || (g.scrub.vas_root == root
+                && (g.scrub.vas_space_id == 0 || g.scrub.vas_space_id == space_id)))
+    {
+        g.scrub.vas_unretired = false;
+        g.scrub.vas_root = 0;
+        g.scrub.vas_space_id = 0;
+    }
+}
+
 /// Releases all kernel-side resources once GSP-RM no longer holds `SCRUB_CLIENT`.
 /// Returns `false` and retains buffers mapped into `SCRUB_VAS` if `SCRUB_VAS`'s own TLB
 /// invalidation failed and remains quarantined (ignoring unrelated clients' quarantined spaces).
@@ -144,13 +167,10 @@ fn release_resources(g: &mut Ga10xGpu) -> bool {
         return false;
     }
     if g.scrub.vas_unretired {
-        if objs::is_vas_space_unretired(g, g.scrub.vas_root, g.scrub.vas_space_id) {
-            let _ = objs::retry_unretired_vas(g, g.scrub.vas_root, g.scrub.vas_space_id);
-        }
-        if objs::is_vas_space_unretired(g, g.scrub.vas_root, g.scrub.vas_space_id) {
+        let _ = objs::retry_unretired_vas(g, g.scrub.vas_root, g.scrub.vas_space_id);
+        if g.scrub.vas_unretired {
             return false;
         }
-        g.scrub.vas_unretired = false;
     }
     g.scrub.vas_root = 0;
     g.scrub.vas_space_id = 0;
@@ -521,7 +541,9 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
     if g.scrub.state != STATE_ACTIVE {
         // A timed-out physical write can still target a range returned by a
         // later allocation. Retry retirement before exposing any new VRAM.
-        if (g.scrub.client_live || scrub_vas_unretired(g)) && !retire(g) {
+        if (g.scrub.client_live || scrub_vas_unretired(g) || has_retained_resources(g))
+            && !retire(g)
+        {
             return Err(ETIMEDOUT);
         }
         return g.mem.zero(phys, bytes);
@@ -987,10 +1009,10 @@ mod tests {
                 assert!(!objs::is_vas_space_unretired(g, scrub_root_2, scrub_sid_2));
 
                 // 5. If an unrelated global `retry_unretired_vas(g, 0, 0)` retires SCRUB_VAS
-                // before `rearm(g)` runs, `rearm(g)` MUST still release retained scrubber buffers
-                // rather than leaking `ring` / `inst_pa` / `chid`.
+                // (even with space_id == 0) and another client subsequently reuses the same
+                // physical root page and gets quarantined, `rearm(g)` MUST still release the
+                // scrubber's retained buffers without blocking on the recycled root.
                 let scrub_root_3 = 0x4_0000_u64;
-                let scrub_sid_3 = 0x3333_u64;
                 objs::seed_test_vas(
                     g,
                     1,
@@ -998,10 +1020,10 @@ mod tests {
                     SCRUB_DEVICE,
                     SCRUB_VAS,
                     scrub_root_3,
-                    scrub_sid_3,
+                    0,
                 );
                 g.scrub.vas_root = scrub_root_3;
-                g.scrub.vas_space_id = scrub_sid_3;
+                g.scrub.vas_space_id = 0;
                 g.scrub.vas_unretired = false;
                 g.scrub.state = STATE_ACTIVE;
                 g.sys
@@ -1015,18 +1037,25 @@ mod tests {
 
                 unsafe { fixture_tlb_invalidate_stuck(false) };
                 assert_eq!(objs::retry_unretired_vas(g, 0, 0), Some(true));
-                assert!(!objs::is_vas_space_unretired(g, scrub_root_3, scrub_sid_3));
-                // Retained ring is still live until `rearm(g)` releases it prior to re-init.
+                assert!(
+                    !g.scrub.vas_unretired,
+                    "retire_vas must clear scrubber vas_unretired on global retirement"
+                );
+                // Another client reuses the exact same physical root page `scrub_root_3` and fails invalidate.
+                objs::seed_test_vas(g, 2, 0xc1e0_0099, 0, 0xbaba_0099, scrub_root_3, 0x9999);
+                unsafe { fixture_tlb_invalidate_stuck(true) };
+                assert!(!objs::release_kernel_vas(g, 0xc1e0_0099, 0xbaba_0099));
+                assert!(objs::is_vas_space_unretired(g, scrub_root_3, 0));
+
+                // Retained ring is still live until `rearm(g)` releases it prior to re-init,
+                // and must NOT block on the other client's recycled root quarantine.
                 assert!(g.scrub.ring.live);
                 let _ = rearm(g);
                 assert!(
-                    !g.scrub.vas_unretired,
-                    "rearm must clear vas_unretired once global retry retired SCRUB_VAS"
-                );
-                assert!(
                     !g.scrub.ring.live,
-                    "rearm must release retained scrubber ring even after global VAS retry"
+                    "rearm must release retained scrubber ring even after recycled root quarantine"
                 );
+                unsafe { fixture_tlb_invalidate_stuck(false) };
 
                 assert!(g.sys.close());
                 objs::release_all(g);
