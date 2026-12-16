@@ -3503,7 +3503,11 @@ impl Ga10xGpu {
             return Err(EIO);
         }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let mut s = fw::parse_static_info(&b[..fw::static_info::BYTES]).map_err(|_| EIO)?;
+        let zero_fb_allowed =
+            !self.gsp.is_null() && fw::is_zero_fb_family(unsafe { (*self.gsp).fw_family });
+        let mut s =
+            fw::parse_static_info_for_zero_fb(&b[..fw::static_info::BYTES], zero_fb_allowed)
+                .map_err(|_| EIO)?;
         if !self.is_gb20x() {
             s.pma = Default::default();
         }

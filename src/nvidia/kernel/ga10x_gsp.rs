@@ -166,6 +166,8 @@ const RADIX3_L2_PAGES: u64 = 512;
 const VBIOS_BYTES: usize = 0x10_0000;
 const RPC_TIMEOUT_MS: u64 = 10_000;
 const INIT_DONE_TIMEOUT_MS: u64 = 15_000;
+// RMARGS and WPR metadata must advertise the same coherent heap.
+const ZERO_FB_GSP_HEAP_BYTES: u64 = 133 * 1024 * 1024;
 
 // ---- GSP-RM 615.71.09 (module parameter `ga10x_gsp_rm=615`, AD10x, boot and unload only) ----
 /// A firmware name of the active driver profile (`nvidia/<release>/...`, stored NUL-terminated) as `request_fw_path`
@@ -765,6 +767,11 @@ pub(crate) struct Ga10xGsp {
     fmc: DmaBuf,
     fmc_args: DmaBuf,
     crash_report: DmaBuf,
+    /// Persistent 4 KiB coherent DMA page for `GspSystemInfo.notifyOpSharedSurfacePhysAddr` (`+0x30`).
+    notify_op: DmaBuf,
+    /// ZERO_FB Blackwell SoC (`GB20B`/`GB20C`): host-allocated coherent sysmem GSP-RM heap
+    /// (`133 MiB = 0x850_0000`) passed in `GSP_ARGUMENTS_CACHED` (`RMARGS +0x48/+0x50`).
+    zero_fb_heap: DmaBuf,
     /// One element's worth of scratch, for building and for receiving.
     elem: *mut u8,
     cmdq_seq: u32,
@@ -1641,6 +1648,7 @@ impl Ga10xGsp {
         }
         match self.release {
             nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07 => b"580.196.07",
+            nv_rs_core::gpu::gsp_image::GspFwRelease::V580_173_02 => b"580.173.02",
             _ => b"580.178.04",
         }
     }
@@ -1711,6 +1719,7 @@ impl Ga10xGsp {
             let next = match self.release {
                 GspFwRelease::V580_178_04 => Some(GspFwRelease::V580_196_07),
                 GspFwRelease::V580_196_07 => Some(GspFwRelease::V580_178_04),
+                GspFwRelease::V580_173_02 => Some(GspFwRelease::V580_178_04),
                 _ => None,
             };
             // Turing and GA100 need bundled Booters for the fallback release.
@@ -1718,9 +1727,22 @@ impl Ga10xGsp {
         } else {
             None
         };
+        let fallback_gb20y = if auto
+            && matches!(
+                self.fw_family,
+                nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Gb20y
+            )
+            && self.release != GspFwRelease::V580_173_02
+        {
+            Some(GspFwRelease::V580_173_02)
+        } else {
+            None
+        };
         let (active_release, fw) = match gsp_image::probe_firmware(
             self.fw_family,
-            core::iter::once(self.release).chain(fallback),
+            core::iter::once(self.release)
+                .chain(fallback)
+                .chain(fallback_gb20y),
             gsp_image::FirmwareRetryPolicy::MissingOnly,
             |name| unsafe { crate::firmware_pack::request_cstr(self.pci, name.as_ptr()) },
         ) {
@@ -1946,6 +1968,21 @@ impl Ga10xGsp {
         let rm = &mut elem[..GSP_PAGE as usize];
         fw::zero(rm);
         q.write_rm_args(rm, shm_dma).map_err(fw_errno)?;
+        if fw::is_zero_fb_family(self.fw_family) {
+            if self.zero_fb_heap.addr() == 0 {
+                self.zero_fb_heap
+                    .alloc_into(&mut self.dma, ZERO_FB_GSP_HEAP_BYTES)?;
+            }
+            fw::wr64(rm, 0x48, self.zero_fb_heap.addr()).map_err(fw_errno)?;
+            fw::wr64(rm, 0x50, ZERO_FB_GSP_HEAP_BYTES).map_err(fw_errno)?;
+            self.note(
+                b"ZERO_FB GSP heap allocated (dma, bytes)\0",
+                self.zero_fb_heap.addr(),
+                ZERO_FB_GSP_HEAP_BYTES,
+                0,
+                0,
+            );
+        }
         self.rmargs.write(&mut self.dma, 0, rm)?;
         self.note(
             b"LibOS args, queues (dma, PTEs, entries)\0",
@@ -3745,10 +3782,18 @@ impl Ga10xGsp {
             subvendor_id: info.fhb_subvendor_id,
             revision_id: info.fhb_revision_id,
         };
+        // On BAR0-only integrated Blackwell SoCs (GB20B/GB20C, `BAR3 == 0`), the PRAMIN
+        // instance memory window sits inside BAR0 at `bar0 + 0x700000`.
+        let is_zero_fb = fw::is_zero_fb_family(self.fw_family);
+        let bar3 = if info.bar[3] == 0 && info.bar[0] != 0 && is_zero_fb {
+            info.bar[0].saturating_add(0x70_0000)
+        } else {
+            info.bar[3]
+        };
         let s = fw::SystemInfo {
             bar0: info.bar[0],
             bar1: info.bar[1],
-            bar3: info.bar[3],
+            bar3,
             // `gpuPhysIoAddr` = `GPUATTACHARG.ioPhysAddr`, which the Linux open RM never sets (osinit.c zeroes the
             // attach arguments): 0, as for 615's GPU_PHYS_IO_ADDR
             io: 0,
@@ -3767,14 +3812,22 @@ impl Ga10xGsp {
             subsystem_device: info.subsystem_device,
             revision: info.revision,
             oor_arch: info.oor_arch,
-            behind_bridge: info.behind_bridge != 0,
+            behind_bridge: if is_zero_fb {
+                false
+            } else {
+                info.behind_bridge != 0
+            },
             flr_supported: Self::effective_flr_supported(&self.boot_id, info.flr_supported),
             bar0_64b: info.bar0_64b != 0,
             upstream_l0s_unsupported: info.upstream_l0s_unsupported != 0,
             upstream_l1_unsupported: info.upstream_l1_unsupported != 0,
             upstream_address_valid: info.upstream_address_valid != 0,
             fhb_bus_info: fhb,
-            chipset_id_info: fw::BusInfo::default(),
+            chipset_id_info: if is_zero_fb {
+                fhb
+            } else {
+                fw::BusInfo::default()
+            },
             hypervisor_type: info.hypervisor_type,
             is_passthru: info.is_passthru != 0,
             link_cap: info.link_cap,
@@ -3791,6 +3844,28 @@ impl Ga10xGsp {
         );
         let mut b = Bytes::zeroed(fw::SYSTEM_INFO_BYTES)?;
         fw::write_system_info(b.get(), &s).map_err(fw_errno)?;
+        if is_zero_fb {
+            if self.notify_op.addr() == 0 {
+                self.notify_op.alloc_into(&mut self.dma, GSP_PAGE)?;
+            }
+            let out = b.get();
+            fw::wr64(out, 0x30, self.notify_op.addr()).map_err(fw_errno)?;
+            fw::wr64(out, 0x38, info.pcie_atomics_op_mask).map_err(fw_errno)?;
+            if info.fhb_vendor_id == 0x10de && info.fhb_device_id == 0x22d1 {
+                // Grace/T254 coherent root port (`CS_NVIDIA_T254 = 0x106d`)
+                fw::wr64(out, 0x70, 0x1_0880_20c1).map_err(fw_errno)?;
+                fw::wr32(out, 0x78, 0x106d).map_err(fw_errno)?;
+            }
+            // ACPI method absent-status defaults on ARM64 SoC (where x86 ACPI _DSM block is skipped)
+            out[0xa0] = 1;
+            fw::wr32(out, 0xa4, 0xffff).map_err(fw_errno)?;
+            fw::wr32(out, 0xa8, 64).map_err(fw_errno)?;
+            fw::wr32(out, 0xec, 0x59).map_err(fw_errno)?;
+            fw::wr32(out, 0x33c, 0x59).map_err(fw_errno)?;
+            out[0x381] = 1; // bIsUnixHdmiFrlComplianceEnabled
+            out[0x38c] = 1; // bClockBoostSupported
+            out[0x3a3] = 1; // bWindowChannelAlwaysMapped
+        }
         // acpiMethodData (_DOD, JT and Optimus _DSM) and bIsPrimary, as nouveau and OpenRM fill them on Optimus
         unsafe {
             nv_rs_ga10x_fill_acpi_sysinfo(
@@ -3805,8 +3880,8 @@ impl Ga10xGsp {
         let ro_active = unsafe { nv_rs_pci_relaxed_ordering_active(self.pci) };
         let ro_mode = unsafe { nv_rs_pci_relaxed_ordering_mode() };
         let reg_opts = fw::BootRegistryOptions {
-            enable_resizable_bar: true,
-            enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
+            enable_resizable_bar: info.bar[1] != 0,
+            enable_dyn_bar1_p2p: info.bar[1] != 0 && unsafe { nv_rs_dyn_bar1_p2p() },
             unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
             disable_ecc: unsafe { nv_rs_disable_ecc() },
             enable_pcie_relaxed_ordering: ro_active,
@@ -4195,15 +4270,19 @@ impl Ga10xGsp {
             };
             let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
             let wp = wpr_params_for_profile(&profile, false);
-            let heap_size = calculate_wpr_heap_size(
-                self.layout.fb_size,
-                0,
-                wp.heap_min_mb,
-                wp.heap_max_mb,
-                wp.heap_max_mb,
-                wp.heap_extra_bytes,
-                0,
-            );
+            let heap_size = if fw::is_zero_fb_family(self.fw_family) {
+                ZERO_FB_GSP_HEAP_BYTES
+            } else {
+                calculate_wpr_heap_size(
+                    self.layout.fb_size,
+                    0,
+                    wp.heap_min_mb,
+                    wp.heap_max_mb,
+                    wp.heap_max_mb,
+                    wp.heap_extra_bytes,
+                    0,
+                )
+            };
             let (crash_addr, crash_size) = if self.fw_family == GspFirmwareChipFamily::Gb20y {
                 self.crash_report.alloc_into(&mut self.dma, GSP_PAGE)?;
                 (self.crash_report.addr(), GSP_PAGE as u32)
@@ -4441,6 +4520,7 @@ impl Ga10xGsp {
                 if res != 0 {
                     self.running = false;
                     self.dump(b"GSP_INIT_DONE reported an error\0");
+                    self.dump_libos_logs();
                     return Err(EIO);
                 }
             }
@@ -4769,6 +4849,8 @@ impl Ga10xGsp {
             &mut self.fmc,
             &mut self.fmc_args,
             &mut self.crash_report,
+            &mut self.notify_op,
+            &mut self.zero_fb_heap,
         ] {
             b.free(dma);
         }
