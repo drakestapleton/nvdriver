@@ -7054,17 +7054,39 @@ fn channel(
     let userd_raw = rd(p, l.h_userd_memory);
     let userd_h = node.classes.resolve_memory_handle(client, userd_raw);
     wr(p, l.h_userd_memory, userd_h);
-    let userd = node.classes.memory.find(client, userd_h).map(|m| m.backing);
-    let userd_pa = match userd {
-        Some(nv_rs_core::rmapi::memory::Backing::Video {
-            offset,
-            bytes,
-            scatter_id: 0,
-            ..
-        }) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => offset + userd_off,
+    let userd_mem_obj = node.classes.memory.find(client, userd_h);
+    let userd = userd_mem_obj.map(|m| (m.backing, m.size));
+    let (userd_pa, userd_vram) = match userd {
+        Some((
+            nv_rs_core::rmapi::memory::Backing::Video {
+                offset,
+                bytes,
+                scatter_id: 0,
+                ..
+            },
+            _,
+        )) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => {
+            (offset + userd_off, true)
+        }
+        Some((nv_rs_core::rmapi::memory::Backing::System { pages, .. }, mem_size))
+            if g.is_zero_fb()
+                && userd_off
+                    .checked_add(0x200)
+                    .is_some_and(|end| end <= mem_size)
+                && ((userd_off & 0xfff) + 0x200) <= 0x1000 =>
+        {
+            let mut dma_pa = 0u64;
+            if unsafe {
+                nv_rs_rmapi_os_page_dma(g.gpu_id, pages, userd_off >> 12, &mut dma_pa)
+            } != 0
+            {
+                return Ok(ST_INVALID_ARGUMENT);
+            }
+            (dma_pa.saturating_add(userd_off & 0xfff), false)
+        }
         other => {
             // kind: 0 no memory object, 1 video, 2 register, 3 system, 4 virtual, 5 other
-            let (kind, bytes, scatter) = match other {
+            let (kind, bytes, scatter) = match other.map(|(b, _)| b) {
                 None => (0, 0, 0),
                 Some(nv_rs_core::rmapi::memory::Backing::Video {
                     bytes, scatter_id, ..
@@ -7194,6 +7216,7 @@ fn channel(
         class,
         p,
         userd_pa,
+        userd_vram,
         err_pa,
         err_token,
         err_off,
@@ -14074,8 +14097,8 @@ mod tests {
                     );
                     let mut user = [0u8; 0x170];
                     let retry_st = objs::channel_alloc(
-                        g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, 0, 0, 0, 0, false,
-                        0, 0, 0, 0,
+                        g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, true, 0, 0, 0, 0,
+                        false, 0, 0, 0, 0,
                     );
                     let chan_records = g.objs.test_count_chan(client, handle);
                     (rec_res, retry_st, chan_records)
