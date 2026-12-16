@@ -110,6 +110,10 @@ pub(crate) struct CeScrubber {
     retire_clean: bool,
     /// `retire` ran and the RM node has not yet disarmed or held this gpu.
     needs_release: bool,
+    /// `SCRUB_VAS` page-table root and space ID tracked so VAS retirement checks stay scoped
+    /// strictly to `SCRUB_CLIENT` instead of blocking on unrelated clients' quarantined spaces.
+    vas_root: u64,
+    vas_space_id: u64,
 }
 
 impl CeScrubber {
@@ -123,10 +127,24 @@ impl CeScrubber {
     }
 }
 
+fn scrub_vas_unretired(g: &Ga10xGpu) -> bool {
+    g.scrub.vas_root != 0 && objs::is_vas_space_unretired(g, g.scrub.vas_root, g.scrub.vas_space_id)
+}
+
 /// Releases all kernel-side resources once GSP-RM no longer holds `SCRUB_CLIENT`.
+/// Returns `false` and retains buffers mapped into `SCRUB_VAS` if `SCRUB_VAS`'s own TLB
+/// invalidation failed and remains quarantined (ignoring unrelated clients' quarantined spaces).
 #[inline(never)]
-fn release_resources(g: &mut Ga10xGpu) {
+fn release_resources(g: &mut Ga10xGpu) -> bool {
     objs::release_kernel_vas(g, SCRUB_CLIENT, SCRUB_VAS);
+    if scrub_vas_unretired(g) {
+        let _ = objs::retry_unretired_vas(g, g.scrub.vas_root, g.scrub.vas_space_id);
+        if scrub_vas_unretired(g) {
+            return false;
+        }
+    }
+    g.scrub.vas_root = 0;
+    g.scrub.vas_space_id = 0;
     if g.scrub.inst_pa != 0 {
         g.mem.free(g.scrub.inst_pa, 0x1000);
         g.scrub.inst_pa = 0;
@@ -149,6 +167,7 @@ fn release_resources(g: &mut Ga10xGpu) {
         g.scrub.chid = 0;
         g.objs.free_internal_chid(chid);
     }
+    true
 }
 
 /// Retires the CE scrubber channel: stops and frees `SCRUB_CLIENT` in GSP-RM and releases
@@ -183,10 +202,10 @@ fn retire(g: &mut Ga10xGpu) -> bool {
         g.scrub.client_live = false;
         g.scrub.chan_live = false;
     }
-    release_resources(g);
+    let clean = release_resources(g);
     g.clear_scrub_watch();
-    g.scrub.retire_clean = true;
-    true
+    g.scrub.retire_clean = clean;
+    clean
 }
 
 /// Submits `dwords` already encoded in `SCRUB_PB_WORDS` and rings `VF_DOORBELL`.
@@ -377,6 +396,10 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     if st != 0 {
         return Err(EIO);
     }
+    let (_, space_id) =
+        objs::vas_root_and_space_id(g, SCRUB_CLIENT, SCRUB_VAS).unwrap_or((root, 0));
+    g.scrub.vas_root = root;
+    g.scrub.vas_space_id = space_id;
 
     // GPFIFO page, one pushbuffer slot per GPFIFO entry, and the semaphore page.
     let pages = RING_BYTES / 0x1000;
@@ -488,7 +511,7 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
     if g.scrub.state != STATE_ACTIVE {
         // A timed-out physical write can still target a range returned by a
         // later allocation. Retry retirement before exposing any new VRAM.
-        if g.scrub.client_live && !retire(g) {
+        if (g.scrub.client_live || scrub_vas_unretired(g)) && !retire(g) {
             return Err(ETIMEDOUT);
         }
         return g.mem.zero(phys, bytes);
@@ -554,7 +577,7 @@ pub(crate) fn is_active(g: &Ga10xGpu) -> bool {
 /// belongs to the previous channel. Fresh VRAM is not assumed zero: the first arm
 /// of a load zeros the free client heap (`channel::zero_client_heap`).
 pub(crate) fn is_fresh(g: &Ga10xGpu) -> bool {
-    g.scrub.state == STATE_UNINIT && !g.scrub.client_live
+    g.scrub.state == STATE_UNINIT && !g.scrub.client_live && !scrub_vas_unretired(g)
 }
 
 /// Drains the GSP queue, then reads the semaphore. `None` when the channel is not
@@ -598,9 +621,9 @@ pub(crate) fn retired_clean(g: &Ga10xGpu) -> bool {
     g.scrub.retire_clean
 }
 
-/// Retire ran and `SCRUB_CLIENT` is still live. The CE may still write VRAM.
+/// Retire ran and `SCRUB_CLIENT` is still live or `SCRUB_VAS` is still quarantined.
 pub(crate) fn unclean(g: &Ga10xGpu) -> bool {
-    g.scrub.state == STATE_FAILED && g.scrub.client_live
+    g.scrub.state == STATE_FAILED && (g.scrub.client_live || scrub_vas_unretired(g))
 }
 
 /// Waits for `seq`. A timeout leaves the channel and its spans to the CE, as stock
@@ -770,6 +793,9 @@ pub(crate) fn rearm(g: &mut Ga10xGpu) -> bool {
     if g.scrub.client_live {
         return false;
     }
+    if scrub_vas_unretired(g) && !release_resources(g) {
+        return false;
+    }
     if g.scrub.state == STATE_FAILED {
         g.scrub.state = STATE_UNINIT;
         g.scrub.needs_release = false;
@@ -814,7 +840,10 @@ fn destruct_wait(g: &mut Ga10xGpu) -> (bool, Option<u32>) {
 #[inline(never)]
 pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
     let (waited, reached) = destruct_wait(g);
-    let client_stopped = if g.scrub.state != STATE_UNINIT || g.scrub.client_live || g.scrub.ring.live
+    let client_stopped = if g.scrub.state != STATE_UNINIT
+        || g.scrub.client_live
+        || g.scrub.ring.live
+        || scrub_vas_unretired(g)
     {
         retire(g)
     } else {
@@ -824,5 +853,125 @@ pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
         client_stopped,
         waited,
         reached,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::ffi::c_void;
+
+    #[test]
+    fn quarantined_other_client_vas_does_not_hold_back_scrubber() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_gsp_regs(on: bool);
+            fn fixture_tlb_invalidate_stuck(stuck: bool);
+        }
+        struct RegsReset;
+        impl Drop for RegsReset {
+            fn drop(&mut self) {
+                unsafe { fixture_gsp_regs(false) };
+            }
+        }
+
+        let gpu = 0x7777_00f2u32;
+        let other_client = 0xc136_9999u32;
+        let other_vas = 0x90f1_9999u32;
+        let other_root = 0x0010_0000u64;
+        let other_sid = 0x9999u64;
+        let scrub_root_1 = 0x0011_0000u64;
+        let scrub_sid_1 = 0x1111u64;
+        let scrub_root_2 = 0x0012_0000u64;
+        let scrub_sid_2 = 0x2222u64;
+
+        let dma_pci = unsafe { fixture_pci_create() };
+        assert!(!dma_pci.is_null());
+        unsafe { fixture_gsp_regs(true) };
+        let _reset = RegsReset;
+
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = crate::ga10x::get(gpu).expect("test gpu");
+                g.sys.open(dma_pci).expect("open test syspool");
+
+                // 1. Quarantine an unrelated client's VA space under a stuck TLB invalidate.
+                objs::seed_test_vas(g, 0, other_client, 0, other_vas, other_root, other_sid);
+                unsafe { fixture_tlb_invalidate_stuck(true) };
+                objs::release_kernel_vas(g, other_client, other_vas);
+                assert!(objs::is_vas_space_unretired(g, other_root, other_sid));
+
+                // 2. Unstuck hardware invalidate without retiring the unrelated client's entry.
+                // Retiring SCRUB_VAS MUST complete cleanly and free the scrubber ring even though
+                // `other_client` still has a quarantined VAS entry.
+                unsafe { fixture_tlb_invalidate_stuck(false) };
+                objs::seed_test_vas(
+                    g,
+                    1,
+                    SCRUB_CLIENT,
+                    SCRUB_DEVICE,
+                    SCRUB_VAS,
+                    scrub_root_1,
+                    scrub_sid_1,
+                );
+                g.scrub.vas_root = scrub_root_1;
+                g.scrub.vas_space_id = scrub_sid_1;
+                g.scrub.state = STATE_ACTIVE;
+                g.sys
+                    .alloc_dma_buf(&mut g.scrub.ring, 0x1000)
+                    .expect("alloc test scrub ring 1");
+                assert!(g.scrub.ring.live);
+
+                assert!(retire(g));
+                assert!(retired_clean(g));
+                assert!(!unclean(g));
+                assert!(!g.scrub.ring.live, "scrubber ring must be freed once SCRUB_VAS retires");
+                assert!(
+                    objs::is_vas_space_unretired(g, other_root, other_sid),
+                    "scrubber cleanup must not touch or depend on unrelated client's quarantined VAS"
+                );
+
+                // 3. Negative control: when SCRUB_VAS's OWN invalidate is stuck, retire fails closed,
+                // retains the scrubber ring, and blocks rearm until SCRUB_VAS retires.
+                objs::seed_test_vas(
+                    g,
+                    1,
+                    SCRUB_CLIENT,
+                    SCRUB_DEVICE,
+                    SCRUB_VAS,
+                    scrub_root_2,
+                    scrub_sid_2,
+                );
+                g.scrub.vas_root = scrub_root_2;
+                g.scrub.vas_space_id = scrub_sid_2;
+                g.scrub.state = STATE_ACTIVE;
+                g.sys
+                    .alloc_dma_buf(&mut g.scrub.ring, 0x1000)
+                    .expect("alloc test scrub ring 2");
+
+                unsafe { fixture_tlb_invalidate_stuck(true) };
+                assert!(!retire(g));
+                assert!(!retired_clean(g));
+                assert!(unclean(g));
+                assert!(
+                    g.scrub.ring.live,
+                    "scrubber ring must be retained while SCRUB_VAS TLB invalidate is stuck"
+                );
+                assert!(!rearm(g), "rearm must refuse while SCRUB_VAS is still quarantined");
+
+                // 4. Once TLB invalidate unstucks, retiring SCRUB_VAS releases the ring cleanly.
+                unsafe { fixture_tlb_invalidate_stuck(false) };
+                assert!(retire(g));
+                assert!(retired_clean(g));
+                assert!(!unclean(g));
+                assert!(!g.scrub.ring.live);
+                assert!(!objs::is_vas_space_unretired(g, scrub_root_2, scrub_sid_2));
+
+                assert!(g.sys.close());
+                objs::release_all(g);
+            });
+        });
+        assert_eq!(unsafe { fixture_pci_close(dma_pci) }, 0);
     }
 }
