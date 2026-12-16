@@ -3739,10 +3739,17 @@ impl Ga10xGsp {
             subvendor_id: info.fhb_subvendor_id,
             revision_id: info.fhb_revision_id,
         };
+        // On BAR0-only integrated Blackwell SoCs (GB20B/GB20C, `BAR3 == 0`), the PRAMIN
+        // instance memory window sits inside BAR0 at `bar0 + 0x700000`.
+        let bar3 = if info.bar[3] == 0 && info.bar[0] != 0 && fw::is_zero_fb_family(self.fw_family) {
+            info.bar[0].saturating_add(0x70_0000)
+        } else {
+            info.bar[3]
+        };
         let s = fw::SystemInfo {
             bar0: info.bar[0],
             bar1: info.bar[1],
-            bar3: info.bar[3],
+            bar3,
             // `gpuPhysIoAddr` = `GPUATTACHARG.ioPhysAddr`, which the Linux open RM never sets (osinit.c zeroes the
             // attach arguments): 0, as for 615's GPU_PHYS_IO_ADDR
             io: 0,
@@ -4349,6 +4356,7 @@ impl Ga10xGsp {
                 if res != 0 {
                     self.running = false;
                     self.dump(b"GSP_INIT_DONE reported an error\0");
+                    self.dump_libos_logs();
                     return Err(EIO);
                 }
             }
