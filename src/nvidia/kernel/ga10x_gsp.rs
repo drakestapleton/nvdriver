@@ -3748,6 +3748,7 @@ impl Ga10xGsp {
         } else {
             info.bar[3]
         };
+        let is_zero_fb = fw::is_zero_fb_family(self.fw_family);
         let s = fw::SystemInfo {
             bar0: info.bar[0],
             bar1: info.bar[1],
@@ -3765,14 +3766,22 @@ impl Ga10xGsp {
             subsystem_device: info.subsystem_device,
             revision: info.revision,
             oor_arch: info.oor_arch,
-            behind_bridge: info.behind_bridge != 0,
-            flr_supported: Self::effective_flr_supported(&self.boot_id, info.flr_supported),
+            behind_bridge: if is_zero_fb {
+                false
+            } else {
+                info.behind_bridge != 0
+            },
+            flr_supported: if is_zero_fb {
+                info.flr_supported != 0
+            } else {
+                Self::effective_flr_supported(&self.boot_id, info.flr_supported)
+            },
             bar0_64b: info.bar0_64b != 0,
             upstream_l0s_unsupported: info.upstream_l0s_unsupported != 0,
             upstream_l1_unsupported: info.upstream_l1_unsupported != 0,
             upstream_address_valid: info.upstream_address_valid != 0,
             fhb_bus_info: fhb,
-            chipset_id_info: if fw::is_zero_fb_family(self.fw_family) {
+            chipset_id_info: if is_zero_fb {
                 fhb
             } else {
                 fw::BusInfo::default()
@@ -3793,14 +3802,26 @@ impl Ga10xGsp {
         );
         let mut b = Bytes::zeroed(fw::SYSTEM_INFO_BYTES)?;
         fw::write_system_info(b.get(), &s).map_err(fw_errno)?;
-        if fw::is_zero_fb_family(self.fw_family) {
+        if is_zero_fb {
             if self.notify_op.addr() == 0 {
                 self.notify_op.alloc_into(&mut self.dma, GSP_PAGE)?;
             }
             let out = b.get();
             out[0x30..0x38].copy_from_slice(&self.notify_op.addr().to_le_bytes());
             out[0x38..0x40].copy_from_slice(&info.pcie_atomics_op_mask.to_le_bytes());
+            if info.fhb_vendor_id == 0x10de && info.fhb_device_id == 0x22d1 {
+                // Grace/T254 coherent root port (`CS_NVIDIA_T254 = 0x106d`)
+                out[0x70..0x78].copy_from_slice(&0x1_0880_20c1u64.to_le_bytes());
+                out[0x78..0x7c].copy_from_slice(&0x106du32.to_le_bytes());
+            }
+            // ACPI method absent-status defaults on ARM64 SoC (where x86 ACPI _DSM block is skipped)
+            out[0xa0] = 1;
+            out[0xa4..0xa8].copy_from_slice(&0xffffu32.to_le_bytes());
+            out[0xa8..0xac].copy_from_slice(&64u32.to_le_bytes());
+            out[0xec..0xf0].copy_from_slice(&0x59u32.to_le_bytes());
+            out[0x33c..0x340].copy_from_slice(&0x59u32.to_le_bytes());
             out[0x381] = 1; // bIsUnixHdmiFrlComplianceEnabled
+            out[0x38c] = 1; // bClockBoostSupported
             out[0x3a3] = 1; // bWindowChannelAlwaysMapped
         }
         // acpiMethodData (_DOD, JT and Optimus _DSM) and bIsPrimary, as nouveau and OpenRM fill them on Optimus
