@@ -646,6 +646,14 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).display_fused_off }
     }
 
+    /// True for integrated `ZERO_FB` Blackwell SoC GPUs (`GB10B`/`GB20B`/`GB20C`) operating
+    /// without dedicated VRAM (`fb_length == 0`).
+    pub fn is_zero_fb(&self) -> bool {
+        !self.gsp.is_null()
+            && fw::is_zero_fb_family(unsafe { (*self.gsp).fw_family })
+            && self.mem.info.fb_length == 0
+    }
+
     /// Exact per-GPU `(main, pm, patch)` GR context buffer sizes matching 580.178.04
     /// `kgraphicsGetMainCtxBufferSize_IMPL` + `kgrctxAlloc{MainCtx,Pm,Patch}Buffer_IMPL`:
     /// `0x20800a32` (`gr_size[0]`, `gr_size[9]`, `gr_size[0x10]`), plus the per-subcontext header
