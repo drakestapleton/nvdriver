@@ -1622,6 +1622,7 @@ pub(crate) fn channel_alloc(
     class: u32,
     user: &mut [u8],
     userd_pa: u64,
+    userd_vram: bool,
     err_pa: u64,
     err_token: u64,
     err_off: u64,
@@ -1711,9 +1712,11 @@ pub(crate) fn channel_alloc(
     let e = |_| EINVAL;
     fw::wr32(p, 0x14, flags).map_err(e)?;
     fw::wr32(p, l.cid, 0).map_err(e)?;
-    put_memdesc(p, l.instance_mem, inst, 0x1000, 2, 1)?;
-    put_memdesc(p, l.userd_mem, userd_pa, 0x200, 2, 1)?;
-    put_memdesc(p, l.ramfc_mem, inst, 0x200, 2, 1)?;
+    let inst_ap = if g.mem.zero_fb { 1u32 } else { 2u32 };
+    let userd_ap = if userd_vram { 2u32 } else { 1u32 };
+    put_memdesc(p, l.instance_mem, inst, 0x1000, inst_ap, 1)?;
+    put_memdesc(p, l.userd_mem, userd_pa, 0x200, userd_ap, 1)?;
+    put_memdesc(p, l.ramfc_mem, inst, 0x200, inst_ap, 1)?;
     put_memdesc(p, l.mthdbuf_mem, mthd_pa, u64::from(mthd_size), 1, 0)?;
     if phys_tsg != 0 {
         fw::wr32(p, l.h_phys_channel_group, phys_tsg).map_err(e)?;
@@ -2077,19 +2080,18 @@ fn golden_run(
         return fail(g, b"golden: VA space directories (status)\0", st);
     }
     // the buffers at their VAs, 4 KiB pages in the space's tables
+    let zero_fb = g.is_zero_fb();
     for i in 0..9 {
         if gva[i] == 0 {
             continue;
         }
-        let (pa, sz, sys) = match GID[i] {
-            0 => (main, ctx[0], false),
-            2 => (patch, ctx[2], false),
-            id => (
-                g.gr_global_pa[id as usize],
-                g.gr_global_size[id as usize],
-                id == 9,
-            ),
+        let id = GID[i];
+        let (pa, sz) = match id {
+            0 => (main, ctx[0]),
+            2 => (patch, ctx[2]),
+            id => (g.gr_global_pa[id as usize], g.gr_global_size[id as usize]),
         };
+        let sys = fw::gr_ctx_buf_in_sysmem(zero_fb, id);
         let mut off = 0u64;
         while off < sz && pa != 0 {
             g.mem.map4k(root, gva[i] + off, pa + off, sys)?;
@@ -2112,9 +2114,10 @@ fn golden_run(
         .map_err(e)?;
         fw::wr32(p, 0x1c, GOLD_VAS).map_err(e)?;
         fw::wr32(p, l.engine_type, 1).map_err(e)?;
-        put_memdesc(p, l.instance_mem, inst, 0x1000, 2, 1)?;
-        put_memdesc(p, l.userd_mem, userd, 0x200, 2, 1)?;
-        put_memdesc(p, l.ramfc_mem, inst, 0x200, 2, 1)?;
+        let inst_ap = if g.mem.zero_fb { 1u32 } else { 2u32 };
+        put_memdesc(p, l.instance_mem, inst, 0x1000, inst_ap, 1)?;
+        put_memdesc(p, l.userd_mem, userd, 0x200, inst_ap, 1)?;
+        put_memdesc(p, l.ramfc_mem, inst, 0x200, inst_ap, 1)?;
         put_memdesc(p, l.mthdbuf_mem, mthd, mthd_size, 1, 0)?;
         fw::wr32(p, l.h_phys_channel_group, GOLD_GROUP).map_err(e)?;
         fw::wr32(p, l.internal_flags, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
@@ -2153,9 +2156,10 @@ fn golden_run(
             }
             let o = 0x30 + 0x20 * n;
             if matches!(id, 0 | 2 | 9 | 10 | 11) {
+                let sys = fw::gr_ctx_buf_in_sysmem(zero_fb, id);
                 fw::wr64(p, o, pa).map_err(e)?;
                 fw::wr64(p, o + 0x10, sz).map_err(e)?;
-                fw::wr32(p, o + 0x18, if id == 9 { 5 } else { 4 }).map_err(e)?;
+                fw::wr32(p, o + 0x18, fw::gr_ctx_promote_phys_attr(sys)).map_err(e)?;
                 fw::wr8(p, o + 0x1e, 1).map_err(e)?;
             }
             fw::wr64(p, o + 0x08, gva[i]).map_err(e)?;
@@ -2319,6 +2323,7 @@ pub(crate) fn gr_object_alloc(
         let mut mapped_root = 0u64;
         let mut mapped_va = [0u64; 3];
         let mut mapped_len = [0u64; 3];
+        let zero_fb = g.is_zero_fb();
         if let Some(root) = vas_root(g, client, ch_vas) {
             // Kernel-managed RM VA space (Vulkan/OpenGL): map & promote all 3D/2D/compute GR buffers
             // in the reserved top-of-47-bit region (`KERNEL_CTX_VA_START..=KERNEL_CTX_VA_END`).
@@ -2335,29 +2340,22 @@ pub(crate) fn gr_object_alloc(
             mapped_root = root;
             let privileged = g.objs.chan[c].privileged;
             for (slot_idx, &id) in IDS.iter().enumerate() {
-                let (buf_pa, buf_sz, sys, init_buf) = match id {
-                    0 => (pa[0], ctx[0], false, true),
-                    1 => (pa[1], ctx[1], false, true),
-                    2 => (pa[2], ctx[2], false, true),
-                    9 => (
-                        g.gr_global_pa[9],
-                        g.gr_global_size[9],
-                        true,
-                        !g.gr_global_init,
-                    ),
-                    10 | 11 => (
+                let (buf_pa, buf_sz, init_buf) = match id {
+                    0 => (pa[0], ctx[0], true),
+                    1 => (pa[1], ctx[1], true),
+                    2 => (pa[2], ctx[2], true),
+                    9 | 10 | 11 => (
                         g.gr_global_pa[id as usize],
                         g.gr_global_size[id as usize],
-                        false,
                         !g.gr_global_init,
                     ),
                     _ => (
                         g.gr_global_pa[id as usize],
                         g.gr_global_size[id as usize],
                         false,
-                        false,
                     ),
                 };
+                let sys = fw::gr_ctx_buf_in_sysmem(zero_fb, id);
                 if buf_pa == 0 || buf_sz == 0 {
                     continue;
                 }
@@ -2403,7 +2401,7 @@ pub(crate) fn gr_object_alloc(
                 if init_buf {
                     fw::wr64(p, o, buf_pa).map_err(e)?;
                     fw::wr64(p, o + 0x10, buf_sz).map_err(e)?;
-                    fw::wr32(p, o + 0x18, if id == 9 { 5 } else { 4 }).map_err(e)?;
+                    fw::wr32(p, o + 0x18, fw::gr_ctx_promote_phys_attr(sys)).map_err(e)?;
                     fw::wr8(p, o + 0x1e, 1).map_err(e)?; // bInitialize
                 }
                 fw::wr64(p, o + 0x08, va).map_err(e)?; // gpuVirtAddr
@@ -2417,9 +2415,10 @@ pub(crate) fn gr_object_alloc(
             // Externally owned UVM VA space (CUDA): initialize per-TSG buffers as bNonmapped.
             for k in 0..3 {
                 let o = 0x30 + 0x20 * k;
+                let sys = fw::gr_ctx_buf_in_sysmem(zero_fb, k as u16);
                 fw::wr64(p, o, pa[k]).map_err(e)?;
                 fw::wr64(p, o + 0x10, ctx[k]).map_err(e)?;
-                fw::wr32(p, o + 0x18, 4).map_err(e)?; // physAttr
+                fw::wr32(p, o + 0x18, fw::gr_ctx_promote_phys_attr(sys)).map_err(e)?; // physAttr
                 fw::wr16(p, o + 0x1c, k as u16).map_err(e)?; // MAIN, PM, PATCH
                 fw::wr8(p, o + 0x1e, 1).map_err(e)?; // bInitialize
                 fw::wr8(p, o + 0x1f, 1).map_err(e)?; // bNonmapped
@@ -2432,9 +2431,10 @@ pub(crate) fn gr_object_alloc(
                         continue;
                     }
                     let o = 0x30 + 0x20 * n;
+                    let sys = fw::gr_ctx_buf_in_sysmem(zero_fb, id);
                     fw::wr64(p, o, g_pa).map_err(e)?;
                     fw::wr64(p, o + 0x10, g.gr_global_size[id as usize]).map_err(e)?;
-                    fw::wr32(p, o + 0x18, if id == 9 { 5 } else { 4 }).map_err(e)?;
+                    fw::wr32(p, o + 0x18, fw::gr_ctx_promote_phys_attr(sys)).map_err(e)?;
                     fw::wr16(p, o + 0x1c, id).map_err(e)?;
                     fw::wr8(p, o + 0x1e, 1).map_err(e)?;
                     fw::wr8(p, o + 0x1f, 1).map_err(e)?;
@@ -2563,7 +2563,7 @@ pub(crate) fn media_object_alloc(
             va = FLCN_CTX_VA_BASE + (u64::from(chid) * FLCN_CTX_VA_STRIDE);
             let mut off = 0u64;
             while off < sz {
-                if let Err(err) = g.mem.map4k(vas_root, va + off, pa + off, false) {
+                if let Err(err) = g.mem.map4k(vas_root, va + off, pa + off, g.mem.zero_fb) {
                     let mut u = 0u64;
                     while u < off {
                         g.mem.unmap4k(vas_root, va + u);
@@ -2581,7 +2581,7 @@ pub(crate) fn media_object_alloc(
             fw::wr32(p, 0x28, 1).map_err(e)?;
             fw::wr64(p, 0x30, pa).map_err(e)?;
             fw::wr64(p, 0x40, sz).map_err(e)?;
-            fw::wr32(p, 0x48, 4).map_err(e)?;
+            fw::wr32(p, 0x48, fw::gr_ctx_promote_phys_attr(g.mem.zero_fb)).map_err(e)?;
             fw::wr16(p, 0x4c, 0).map_err(e)?;
             fw::wr8(p, 0x4e, 1).map_err(e)?;
             fw::wr8(p, 0x4f, 1).map_err(e)?;
@@ -3405,8 +3405,8 @@ mod tests {
 
                 let mut user = [0u8; 0x170];
                 let st = channel_alloc(
-                    g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, 0, 0, 0, 0, false, 0,
-                    0, 0, 0,
+                    g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, true, 0, 0, 0, 0,
+                    false, 0, 0, 0, 0,
                 );
                 let count = g
                     .objs
