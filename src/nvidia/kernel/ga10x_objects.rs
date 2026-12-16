@@ -718,7 +718,9 @@ fn reconcile_retained_vas_inner(
     }) {
         let (parent, old_gsp) = (g.objs.vas[i].parent, g.objs.vas[i].gsp_handle);
         match g.rm_free(client, parent, old_gsp) {
-            Ok(0 | ST_OBJECT_NOT_FOUND) => vas_release(g, i),
+            Ok(0 | ST_OBJECT_NOT_FOUND) => {
+                let _ = vas_release(g, i);
+            }
             _ => return Err(EBUSY),
         }
     }
@@ -1218,7 +1220,7 @@ fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
 }
 
 #[inline(never)]
-fn vas_release(g: &mut Ga10xGpu, i: usize) {
+fn vas_release(g: &mut Ga10xGpu, i: usize) -> bool {
     let root = g.objs.vas[i].root;
     let space_id = g.objs.vas[i].space_id;
     g.objs.vas[i] = Vas {
@@ -1246,24 +1248,29 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
             retire_vas(g, root, space_id);
         } else {
             record_unretired_vas(g, root, space_id);
+            return false;
         }
     }
+    true
 }
 
 /// Releases all kernel-managed VA space entries (live or retained) tracked under
 /// `(client, handle)`, flushing FB and invalidating each root's TLB entries (or quarantining
-/// its root on invalidation failure).
+/// its root on invalidation failure). Returns `true` iff every released entry retired cleanly
+/// without entering quarantine.
 #[inline(never)]
-pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
+pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) -> bool {
     if handle == 0 {
-        return;
+        return true;
     }
+    let mut all_retired = true;
     let end = g.objs.vas_end;
     for i in 0..end {
         if g.objs.vas[i].client == client && g.objs.vas[i].handle == handle {
-            vas_release(g, i);
+            all_retired &= vas_release(g, i);
         }
     }
+    all_retired
 }
 
 // ---- channel groups, context shares, channels ----
@@ -3271,6 +3278,11 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
     let fecs = g.gr_global_pa[9];
     g.sys.free(fecs, g.gr_global_size[9]);
     g.gr_global_pa[9] = 0;
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_unretired_vas_oom(g: &mut Ga10xGpu, oom: bool) {
+    g.objs.unretired_vas_oom = oom;
 }
 
 #[cfg(test)]
