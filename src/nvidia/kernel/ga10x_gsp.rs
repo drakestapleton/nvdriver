@@ -747,6 +747,8 @@ pub(crate) struct Ga10xGsp {
     fmc: DmaBuf,
     fmc_args: DmaBuf,
     crash_report: DmaBuf,
+    /// Persistent 4 KiB coherent DMA page for `GspSystemInfo.notifyOpSharedSurfacePhysAddr` (`+0x30`).
+    notify_op: DmaBuf,
     /// One element's worth of scratch, for building and for receiving.
     elem: *mut u8,
     cmdq_seq: u32,
@@ -3770,7 +3772,11 @@ impl Ga10xGsp {
             upstream_l1_unsupported: info.upstream_l1_unsupported != 0,
             upstream_address_valid: info.upstream_address_valid != 0,
             fhb_bus_info: fhb,
-            chipset_id_info: fw::BusInfo::default(),
+            chipset_id_info: if fw::is_zero_fb_family(self.fw_family) {
+                fhb
+            } else {
+                fw::BusInfo::default()
+            },
             hypervisor_type: info.hypervisor_type,
             is_passthru: info.is_passthru != 0,
             link_cap: info.link_cap,
@@ -3787,6 +3793,16 @@ impl Ga10xGsp {
         );
         let mut b = Bytes::zeroed(fw::SYSTEM_INFO_BYTES)?;
         fw::write_system_info(b.get(), &s).map_err(fw_errno)?;
+        if fw::is_zero_fb_family(self.fw_family) {
+            if self.notify_op.addr() == 0 {
+                self.notify_op.alloc_into(&mut self.dma, GSP_PAGE)?;
+            }
+            let out = b.get();
+            out[0x30..0x38].copy_from_slice(&self.notify_op.addr().to_le_bytes());
+            out[0x38..0x40].copy_from_slice(&info.pcie_atomics_op_mask.to_le_bytes());
+            out[0x381] = 1; // bIsUnixHdmiFrlComplianceEnabled
+            out[0x3a3] = 1; // bWindowChannelAlwaysMapped
+        }
         // acpiMethodData (_DOD, JT and Optimus _DSM) and bIsPrimary, as nouveau and OpenRM fill them on Optimus
         unsafe {
             nv_rs_ga10x_fill_acpi_sysinfo(
@@ -3797,8 +3813,8 @@ impl Ga10xGsp {
         }
         self.send(function::GSP_SET_SYSTEM_INFO, b.get())?;
         let reg_opts = fw::BootRegistryOptions {
-            enable_resizable_bar: true,
-            enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
+            enable_resizable_bar: info.bar[1] != 0,
+            enable_dyn_bar1_p2p: info.bar[1] != 0 && unsafe { nv_rs_dyn_bar1_p2p() },
             unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
             disable_ecc: unsafe { nv_rs_disable_ecc() },
         };
@@ -4685,6 +4701,7 @@ impl Ga10xGsp {
             &mut self.fmc,
             &mut self.fmc_args,
             &mut self.crash_report,
+            &mut self.notify_op,
         ] {
             b.free(dma);
         }
