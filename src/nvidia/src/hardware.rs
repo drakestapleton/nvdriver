@@ -155,6 +155,16 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         name: "NVIDIA P102-100 (GP102 Unlocked)",
         route: Route::Proprietary,
     },
+    // NVIDIA GB10 / GB20B (shipping DGX Spark P4242 reports subsystem 10de:0000, whereas
+    // the pinned 580.178.04 product matrix only lists 10de:21ec; without this fallback
+    // KernelGpu::prepare rejects shipping DGX Spark silicon with -ENODEV).
+    Product {
+        device: 0x2e12,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GB10",
+        route: Route::OpenOnly,
+    },
 ];
 
 /// Product listing is scope metadata, not proof the replacement can drive this GPU.
@@ -725,5 +735,17 @@ mod tests {
                 1
             );
         }
+    }
+    #[test]
+    fn gb10_dgx_spark_subsystem_zero_admitted() {
+        // Shipping DGX Spark GB10 reports PCI ID 10de:2e12 with subsystem 10de:0000.
+        let spark = product(0x2e12, 0x10de, 0x0000).expect("GB10 subsystem 0x0000 fallback");
+        assert_eq!(spark.name, "NVIDIA GB10");
+        assert_eq!(spark.route, Route::OpenOnly);
+        assert!(pci_admitted(3, 0, 0x10de, 0x2e12, 0x10de, 0x0000));
+        // The pinned 10de:21ec row still takes precedence when matched.
+        let matrix = product(0x2e12, 0x10de, 0x21ec).expect("GB10 matrix row");
+        assert_eq!(matrix.name, "NVIDIA GB10");
+        assert_eq!(matrix.route, Route::OpenOnly);
     }
 }
