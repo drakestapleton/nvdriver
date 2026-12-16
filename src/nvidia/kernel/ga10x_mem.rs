@@ -364,7 +364,9 @@ impl Ga10xMem {
         self.int_pages = int_pages;
         self.int_floor = floor;
         self.int_top = top;
-        self.client_base = 0;
+        // Inclusive empty range (`client_base > client_last`): FB-info reports 0 bytes,
+        // `start_client_heap_scrub` skips cleanly, and VRAM-only modeset allocations fail `-ENOMEM`.
+        self.client_base = 1;
         self.client_last = 0;
         self.vram_limit_bytes = 0;
         self.sys_cpu = cpu_ptr;
@@ -2486,8 +2488,7 @@ mod tests {
         assert!(mem.zero_fb);
         assert_eq!(mem.bar1_mapped, 0);
         assert_eq!(mem.bar1_doorbell, 0);
-        assert_eq!(mem.client_base, 0);
-        assert_eq!(mem.client_last, 0);
+        assert!(mem.client_base > mem.client_last);
         assert!(mem.int_floor != 0);
         assert_eq!(mem.int_top - mem.int_floor, 1 << 20);
 
