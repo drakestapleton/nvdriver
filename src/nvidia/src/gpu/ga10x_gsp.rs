@@ -97,6 +97,33 @@ pub fn display_fused_off(family: GspFirmwareChipFamily, mut read: impl FnMut(u32
     v >> 20 != 0xbad && v & 1 != 0
 }
 
+/// Whether `family` is an integrated `ZERO_FB` Blackwell SoC (`GB10B`/`GB20B`/`GB20C`,
+/// `open-gpu-kernel-modules` `g_gpu_nvoc.c` `PDB_PROP_GPU_ZERO_FB = NV_TRUE`) that operates
+/// with coherent system memory when no dedicated VRAM (`raw_fb_mb == 0`) is present.
+pub const fn is_zero_fb_family(family: GspFirmwareChipFamily) -> bool {
+    matches!(
+        family,
+        GspFirmwareChipFamily::Gb10y | GspFirmwareChipFamily::Gb20y
+    )
+}
+
+/// Whether GR context buffer `buf_id` (`NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_*`) lives in
+/// coherent system memory: always for `FECS_EVENT` (`9`), and for every buffer on `ZERO_FB`
+/// (`GB10B`/`GB20B`) so MMU V3 maps it with `PCF` bit 0 (`uncached` / volatile sysmem).
+pub const fn gr_ctx_buf_in_sysmem(zero_fb: bool, buf_id: u16) -> bool {
+    zero_fb || buf_id == 9
+}
+
+/// `NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY.physAttr` for a GR context buffer: `5` for
+/// coherent system memory (uncached), `4` for local VRAM.
+pub const fn gr_ctx_promote_phys_attr(in_sysmem: bool) -> u32 {
+    if in_sysmem {
+        5
+    } else {
+        4
+    }
+}
+
 /// Why a firmware image, the VBIOS or a GSP-RM message was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -4454,6 +4481,76 @@ mod tests {
             // a PRI error with bit 0 set is not fused off
             assert!(!display_fused_off(f, fuse(0x82_0c04, 0xbadf_1101)), "{f:?}");
         }
+    }
+
+    #[test]
+    fn zero_fb_family_crashcat_wpr2_and_uncached_gr_ctx_attrs() {
+        use crate::gpu::chip_arch::BootId;
+        use crate::gpu::gsp_boot::{
+            calculate_wpr_heap_size, init_wpr_meta_gb10b, wpr_params_for_profile, Gh100WprInputs,
+        };
+        use crate::uvm::mmu_v3;
+        use GspFirmwareChipFamily::*;
+
+        assert!(is_zero_fb_family(Gb10y));
+        assert!(is_zero_fb_family(Gb20y));
+        for f in [Tu10x, Tu11x, Ga100, Ga10x, Ad10x, Gh100, Gb10x, Gb20x, Null] {
+            assert!(!is_zero_fb_family(f), "{f:?}");
+        }
+
+        // ZERO_FB (fb_size = 0) computes valid WPR2 heap size and wires the 4096 B CrashCat buffer.
+        let profile = BootId::decode(0x1bb0_00a1, 0x1bba_1000)
+            .profile()
+            .expect("GB20B profile");
+        let wp = wpr_params_for_profile(&profile, false);
+        let heap = calculate_wpr_heap_size(
+            0,
+            0,
+            wp.heap_min_mb,
+            wp.heap_max_mb,
+            wp.heap_max_mb,
+            wp.heap_extra_bytes,
+            0,
+        );
+        assert!(heap >= (u64::from(wp.heap_min_mb) << 20));
+        let wpr = init_wpr_meta_gb10b(&Gh100WprInputs {
+            pmu_reserved_size: wp.pmu_reserved_size as u32,
+            sysmem_addr_of_radix3_elf: 0x1_0000_0000,
+            size_of_radix3_elf: 0x200_0000,
+            sysmem_addr_of_bootloader: 0x1_0200_0000,
+            size_of_bootloader: 0x6000,
+            bootloader_code_offset: 0x1800,
+            bootloader_data_offset: 0x800,
+            bootloader_manifest_offset: 0,
+            sysmem_addr_of_signature: 0x1_0300_0000,
+            size_of_signature: 0x1000,
+            non_wpr_heap_size: wp.non_wpr_heap_size,
+            gsp_fw_heap_size: heap,
+            frts_size: wp.frts_size,
+            vf_partition_count: 0,
+            sysmem_addr_of_crash_report: 0x2_0000_1000,
+            size_of_crash_report: GSP_PAGE as u32,
+            sriov_enabled: false,
+        });
+        assert_eq!(wpr.sysmem_addr_of_crash_report, 0x2_0000_1000);
+        assert_eq!(wpr.size_of_crash_report, GSP_PAGE as u32);
+        assert_eq!(wpr.vga_workspace_size, 0);
+        assert_eq!(wpr.pmu_reserved_size, 0);
+        assert_eq!(wpr.non_wpr_heap_size, 0);
+
+        // GR context buffer aperture + PROMOTE_CTX physAttr + MMU V3 uncached PCF bit 0.
+        for id in [0u16, 1, 2, 3, 4, 5, 6, 10, 11] {
+            assert!(!gr_ctx_buf_in_sysmem(false, id));
+            assert_eq!(gr_ctx_promote_phys_attr(gr_ctx_buf_in_sysmem(false, id)), 4);
+            assert!(gr_ctx_buf_in_sysmem(true, id));
+            assert_eq!(gr_ctx_promote_phys_attr(gr_ctx_buf_in_sysmem(true, id)), 5);
+            let pte =
+                mmu_v3::make_rm_pte(0x4000_0000, gr_ctx_buf_in_sysmem(true, id), 0, true, false);
+            assert_eq!((pte >> 1) & 3, 2); // aperture = coherent sysmem
+            assert_ne!((pte >> 3) & 0x1, 0); // NV_MMU_VER3_PTE_PCF bit 0 = uncached
+        }
+        assert!(gr_ctx_buf_in_sysmem(false, 9));
+        assert_eq!(gr_ctx_promote_phys_attr(gr_ctx_buf_in_sysmem(false, 9)), 5);
     }
 
     #[test]
