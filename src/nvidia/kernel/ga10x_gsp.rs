@@ -4204,7 +4204,7 @@ impl Ga10xGsp {
                 wp.heap_extra_bytes,
                 0,
             );
-            let (crash_addr, crash_size) = if profile.boot42_impl == 0xb {
+            let (crash_addr, crash_size) = if self.fw_family == GspFirmwareChipFamily::Gb20y {
                 self.crash_report.alloc_into(&mut self.dma, GSP_PAGE)?;
                 (self.crash_report.addr(), GSP_PAGE as u32)
             } else {
@@ -4229,7 +4229,7 @@ impl Ga10xGsp {
                 size_of_crash_report: crash_size,
                 sriov_enabled: false,
             };
-            self.wpr = if profile.boot42_impl == 0xb {
+            self.wpr = if fw::is_zero_fb_family(self.fw_family) {
                 init_wpr_meta_gb10b(&inp)
             } else {
                 init_wpr_meta_gh100(&inp)
