@@ -1588,12 +1588,7 @@ impl Ga10xGsp {
             return Ok(());
         }
         let path = nv_rs_core::gpu::gsp_ucode::bootloader_firmware_name(self.fw_family);
-        let (data, size, handle) = if self.fw_family == GspFirmwareChipFamily::Gb20y {
-            self.request_fw_path(nv_rs_core::gpu::gsp_ucode::BOOTLOADER_GB20B_FIRMWARE)
-                .or_else(|_| self.request_fw_path(path))?
-        } else {
-            self.request_fw_path(path)?
-        };
+        let (data, size, handle) = self.request_fw_path(path)?;
         let bytes = unsafe { core::slice::from_raw_parts(data, size) };
         let res = (|| {
             let (img, code_off, data_off, manifest_off) =
