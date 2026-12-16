@@ -580,8 +580,10 @@ pub const fn signature_section_name(
         (ArchFamily::Ada, _, false) => Some(".fwsignature_ad10x"),
         (ArchFamily::Hopper, _, false) => Some(".fwsignature_gh100"),
         (ArchFamily::Hopper, _, true) => Some(".fwsignature_cc_gh100"),
+        (ArchFamily::Blackwell1, 0xb, false) => Some(".fwsignature_gb10y"),
         (ArchFamily::Blackwell1, _, false) => Some(".fwsignature_gb10x"),
         (ArchFamily::Blackwell1, _, true) => Some(".fwsignature_cc_gb10x"),
+        (ArchFamily::Blackwell2, 0xb | 0xc, false) => Some(".fwsignature_gb20y"),
         (ArchFamily::Blackwell2 | ArchFamily::Rubin, _, false) => Some(".fwsignature_gb20x"),
         (ArchFamily::Blackwell2 | ArchFamily::Rubin, _, true) => Some(".fwsignature_cc_gb20x"),
         _ => None,
@@ -815,6 +817,21 @@ mod tests {
         assert_eq!(
             signature_section_name(&gh100, true),
             Some(".fwsignature_cc_gh100")
+        );
+        let gb202 = profile_for(0x1b, 0x2).unwrap();
+        assert_eq!(
+            signature_section_name(&gb202, false),
+            Some(".fwsignature_gb20x")
+        );
+        let gb20b = profile_for(0x1b, 0xb).unwrap();
+        assert_eq!(
+            signature_section_name(&gb20b, false),
+            Some(".fwsignature_gb20y")
+        );
+        let gb20c = profile_for(0x1b, 0xc).unwrap();
+        assert_eq!(
+            signature_section_name(&gb20c, false),
+            Some(".fwsignature_gb20y")
         );
     }
 
