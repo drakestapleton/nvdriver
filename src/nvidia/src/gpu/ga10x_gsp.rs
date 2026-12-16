@@ -4913,6 +4913,24 @@ mod tests {
             pci_config_mirror_for_family(GspFirmwareChipFamily::Gb20x),
             (0x09_2000, 0x1000)
         );
+        assert_eq!(
+            pci_config_mirror_for_family(GspFirmwareChipFamily::Gb20y),
+            (0x09_2000, 0x1000)
+        );
+
+        let zero_fb_buf = vec![0u8; static_info::BYTES];
+        assert_eq!(parse_static_info(&zero_fb_buf), Err(Error::NotFound));
+        let zero_fb = parse_static_info_for_zero_fb(&zero_fb_buf, true).unwrap();
+        assert_eq!(zero_fb.fb_length, 0);
+        assert_eq!(zero_fb.heap_base, 0);
+        assert_eq!(zero_fb.heap_limit, 0);
+        // Negative control: nonzero fb_length with zero unprotected regions is still rejected.
+        let mut bad_fb = vec![0u8; static_info::BYTES];
+        wr64(&mut bad_fb, static_info::FB_LENGTH, 16u64 << 30).unwrap();
+        assert_eq!(
+            parse_static_info_for_zero_fb(&bad_fb, true),
+            Err(Error::NotFound)
+        );
 
         let ga100 = fb_layout_for_family(40960, 1, false).unwrap();
         assert_eq!(ga100.frts_size, 0);
