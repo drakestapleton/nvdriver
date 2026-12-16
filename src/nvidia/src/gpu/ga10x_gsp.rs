@@ -3535,6 +3535,13 @@ pub fn decode_gid_uuid(length: usize, data: &[u8]) -> Option<[u8; 16]> {
 }
 
 pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
+    parse_static_info_for_zero_fb(b, false)
+}
+
+/// Like [`parse_static_info`], but allows `fb_length == 0` with zero unprotected FB regions
+/// on `ZERO_FB` Blackwell SoCs (`GB10B`/`GB20B`/`GB20C`), where internal allocations live in
+/// coherent system memory instead of a discrete VRAM heap.
+pub fn parse_static_info_for_zero_fb(b: &[u8], zero_fb_allowed: bool) -> Result<StaticInfo> {
     use static_info::*;
     span(b, 0, BYTES)?;
     let mut s = StaticInfo {
@@ -3579,7 +3586,7 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
             s.heap_limit = limit - reserved;
         }
     }
-    if best == 0 {
+    if best == 0 && !(zero_fb_allowed && s.fb_length == 0) {
         return Err(Error::NotFound);
     }
     Ok(s)
