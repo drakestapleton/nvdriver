@@ -7055,9 +7055,10 @@ fn channel(
     let userd_h = node.classes.resolve_memory_handle(client, userd_raw);
     wr(p, l.h_userd_memory, userd_h);
     let userd_mem_obj = node.classes.memory.find(client, userd_h);
-    let userd = userd_mem_obj.map(|m| (m.backing, m.size));
+    let userd = userd_mem_obj.map(|m| (m.gpu, m.backing, m.size));
     let (userd_pa, userd_vram) = match userd {
         Some((
+            _,
             nv_rs_core::rmapi::memory::Backing::Video {
                 offset,
                 bytes,
@@ -7068,8 +7069,10 @@ fn channel(
         )) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => {
             (offset + userd_off, true)
         }
-        Some((nv_rs_core::rmapi::memory::Backing::System { pages, .. }, mem_size))
+        Some((mem_gpu, nv_rs_core::rmapi::memory::Backing::System { pages, .. }, mem_size))
             if g.is_zero_fb()
+                && !node.classes.rusd.is_buffer(mem_gpu, pages)
+                && !node.classes.rusd.is_buffer(g.gpu_id, pages)
                 && userd_off
                     .checked_add(0x200)
                     .is_some_and(|end| end <= mem_size)
@@ -7086,7 +7089,7 @@ fn channel(
         }
         other => {
             // kind: 0 no memory object, 1 video, 2 register, 3 system, 4 virtual, 5 other
-            let (kind, bytes, scatter) = match other.map(|(b, _)| b) {
+            let (kind, bytes, scatter) = match other.map(|(_, b, _)| b) {
                 None => (0, 0, 0),
                 Some(nv_rs_core::rmapi::memory::Backing::Video {
                     bytes, scatter_id, ..
