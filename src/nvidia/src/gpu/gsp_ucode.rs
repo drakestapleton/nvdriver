@@ -174,9 +174,8 @@ pub const fn bootloader_firmware_name(family: GspFirmwareChipFamily) -> &'static
         GspFirmwareChipFamily::Gb10x | GspFirmwareChipFamily::Gb10y => {
             "nvidia/gb100/gsp/bootloader-580.bin"
         }
-        GspFirmwareChipFamily::Gb20x | GspFirmwareChipFamily::Gb20y => {
-            "nvidia/gb202/gsp/bootloader-580.bin"
-        }
+        GspFirmwareChipFamily::Gb20x => "nvidia/gb202/gsp/bootloader-580.bin",
+        GspFirmwareChipFamily::Gb20y => BOOTLOADER_GB20B_FIRMWARE,
         GspFirmwareChipFamily::Null => "",
     }
 }
