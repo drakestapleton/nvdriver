@@ -8904,6 +8904,33 @@ static bool nv_rs_modeset_has_disp_head(struct nv_rs_modeset_file *f,
 	return found;
 }
 
+static int nv_rs_modeset_authorize_disp_head(struct nv_rs_modeset_file *f,
+					     u32 device_handle, u32 disp_handle,
+					     u32 head, bool allow_layer_perms)
+{
+	struct nv_rs_kms_device_slot *dev;
+	bool authorized = false;
+
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	mutex_lock(&f->lock);
+	dev = nv_rs_modeset_find_device_locked(f, device_handle);
+	if (!dev || disp_handle < 1u || disp_handle > dev->num_disps ||
+	    head >= dev->num_heads) {
+		mutex_unlock(&f->lock);
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		return -EINVAL;
+	}
+	if (nv_rs_modeset_is_owner_locked(f, dev) ||
+	    (allow_layer_perms &&
+	     (nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 1u /* FLIPPING */) ||
+	      nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 2u /* MODESET */) ||
+	      nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 3u /* SUB_OWNER */))))
+		authorized = true;
+	mutex_unlock(&f->lock);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
+	return authorized ? 0 : -EPERM;
+}
+
 static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 					   const struct nv_rs_kms_ioctl_params *p)
 {
@@ -8917,8 +8944,10 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 	rc = nv_rs_nvkms_validate_set_cursor_image(p->address, p->size, req[0], req[1], req[2]);
 	if (rc)
 		return rc;
-	if (!nv_rs_modeset_has_disp_head(f, req[0], req[1], req[2]))
-		return -EINVAL;
+	/* Require display-control ownership before mutating shared Core cursor state. */
+	rc = nv_rs_modeset_authorize_disp_head(f, req[0], req[1], req[2], false);
+	if (rc)
+		return rc;
 	if (req[3] != 0) {
 		mutex_lock(&nv_rs_modeset_owner_lock);
 		if (!nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], req[3])) {
@@ -8960,6 +8989,8 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 			nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
 			mutex_lock(&nv_rs_kms_lock);
 			kms_dev->heads[req[2]].cursor_surface_handle = 0;
+			kms_dev->heads[req[2]].hw_cursor_handle_id = 0;
+			kms_dev->heads[req[2]].hw_cursor_w = 0;
 			mutex_unlock(&nv_rs_kms_lock);
 			mutex_unlock(&kms_dev->commit_lock);
 			kms_close_device(kms_dev);
@@ -9068,8 +9099,10 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 	rc = nv_rs_nvkms_validate_set_lut(p->address, p->size, req[0], req[1], req[2]);
 	if (rc)
 		return rc;
-	if (!nv_rs_modeset_has_disp_head(f, req[0], req[1], req[2]))
-		return -EINVAL;
+	/* Require display ownership or layer permissions (nvkms.c SetLut -> nvCheckLayerPermissions). */
+	rc = nv_rs_modeset_authorize_disp_head(f, req[0], req[1], req[2], true);
+	if (rc)
+		return rc;
 	/* NvKmsSetLutCommonParams starts at +0x0c: inputLut/outputLut surface handles & enable flags. */
 	memcpy(&in_surf, req_buf + 12u, 4u);
 	in_en = req_buf[24u];
