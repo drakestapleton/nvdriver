@@ -1612,6 +1612,7 @@ impl Ga10xGsp {
         }
         match self.release {
             nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07 => b"580.196.07",
+            nv_rs_core::gpu::gsp_image::GspFwRelease::V580_173_02 => b"580.173.02",
             _ => b"580.178.04",
         }
     }
@@ -1682,6 +1683,7 @@ impl Ga10xGsp {
             let next = match self.release {
                 GspFwRelease::V580_178_04 => Some(GspFwRelease::V580_196_07),
                 GspFwRelease::V580_196_07 => Some(GspFwRelease::V580_178_04),
+                GspFwRelease::V580_173_02 => Some(GspFwRelease::V580_178_04),
                 _ => None,
             };
             // Turing and GA100 need bundled Booters for the fallback release.
@@ -1689,9 +1691,22 @@ impl Ga10xGsp {
         } else {
             None
         };
+        let fallback_gb20y = if auto
+            && matches!(
+                self.fw_family,
+                nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Gb20y
+            )
+            && self.release != GspFwRelease::V580_173_02
+        {
+            Some(GspFwRelease::V580_173_02)
+        } else {
+            None
+        };
         let (active_release, fw) = match gsp_image::probe_firmware(
             self.fw_family,
-            core::iter::once(self.release).chain(fallback),
+            core::iter::once(self.release)
+                .chain(fallback)
+                .chain(fallback_gb20y),
             gsp_image::FirmwareRetryPolicy::MissingOnly,
             |name| unsafe { crate::firmware_pack::request_cstr(self.pci, name.as_ptr()) },
         ) {
