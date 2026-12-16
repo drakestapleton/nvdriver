@@ -749,6 +749,9 @@ pub(crate) struct Ga10xGsp {
     crash_report: DmaBuf,
     /// Persistent 4 KiB coherent DMA page for `GspSystemInfo.notifyOpSharedSurfacePhysAddr` (`+0x30`).
     notify_op: DmaBuf,
+    /// ZERO_FB Blackwell SoC (`GB20B`/`GB20C`): host-allocated coherent sysmem GSP-RM heap
+    /// (`133 MiB = 0x850_0000`) passed in `GSP_ARGUMENTS_CACHED` (`RMARGS +0x48/+0x50`).
+    zero_fb_heap: DmaBuf,
     /// One element's worth of scratch, for building and for receiving.
     elem: *mut u8,
     cmdq_seq: u32,
@@ -1934,6 +1937,22 @@ impl Ga10xGsp {
         let rm = &mut elem[..GSP_PAGE as usize];
         fw::zero(rm);
         q.write_rm_args(rm, shm_dma).map_err(fw_errno)?;
+        if fw::is_zero_fb_family(self.fw_family) {
+            const ZERO_FB_GSP_HEAP_BYTES: u64 = 133 * 1024 * 1024;
+            if self.zero_fb_heap.addr() == 0 {
+                self.zero_fb_heap
+                    .alloc_into(&mut self.dma, ZERO_FB_GSP_HEAP_BYTES)?;
+            }
+            fw::wr64(rm, 0x48, self.zero_fb_heap.addr()).map_err(fw_errno)?;
+            fw::wr64(rm, 0x50, ZERO_FB_GSP_HEAP_BYTES).map_err(fw_errno)?;
+            self.note(
+                b"ZERO_FB GSP heap allocated (dma, bytes)\0",
+                self.zero_fb_heap.addr(),
+                ZERO_FB_GSP_HEAP_BYTES,
+                0,
+                0,
+            );
+        }
         self.rmargs.write(&mut self.dma, 0, rm)?;
         self.note(
             b"LibOS args, queues (dma, PTEs, entries)\0",
@@ -4147,15 +4166,19 @@ impl Ga10xGsp {
             };
             let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
             let wp = wpr_params_for_profile(&profile, false);
-            let heap_size = calculate_wpr_heap_size(
-                self.layout.fb_size,
-                0,
-                wp.heap_min_mb,
-                wp.heap_max_mb,
-                wp.heap_max_mb,
-                wp.heap_extra_bytes,
-                0,
-            );
+            let heap_size = if fw::is_zero_fb_family(self.fw_family) {
+                133 * 1024 * 1024
+            } else {
+                calculate_wpr_heap_size(
+                    self.layout.fb_size,
+                    0,
+                    wp.heap_min_mb,
+                    wp.heap_max_mb,
+                    wp.heap_max_mb,
+                    wp.heap_extra_bytes,
+                    0,
+                )
+            };
             let (crash_addr, crash_size) = if self.fw_family == GspFirmwareChipFamily::Gb20y {
                 self.crash_report.alloc_into(&mut self.dma, GSP_PAGE)?;
                 (self.crash_report.addr(), GSP_PAGE as u32)
@@ -4723,6 +4746,7 @@ impl Ga10xGsp {
             &mut self.fmc_args,
             &mut self.crash_report,
             &mut self.notify_op,
+            &mut self.zero_fb_heap,
         ] {
             b.free(dma);
         }

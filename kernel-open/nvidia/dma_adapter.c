@@ -35,7 +35,7 @@
  * for every caller of this adapter; the real limits remain the device DMA mask and
  * host fragmentation, which can still fail a request with -ENOMEM.
  */
-#define NV_RS_DMA_MAX_BYTES (64UL * 1024 * 1024)
+#define NV_RS_DMA_MAX_BYTES (256UL * 1024 * 1024)
 /*
  * Explicit retention limit for quarantined contexts (#1038). A context whose PCI
  * lease is released keeps its coherent allocations, because freeing them needs
