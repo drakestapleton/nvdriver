@@ -3625,6 +3625,28 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
 }
 
 #[cfg(test)]
+pub(crate) fn seed_test_vas(
+    g: &mut Ga10xGpu,
+    slot: usize,
+    client: u32,
+    parent: u32,
+    handle: u32,
+    root: u64,
+    space_id: u64,
+) {
+    g.objs.vas[slot] = Vas {
+        client,
+        parent,
+        handle,
+        gsp_handle: handle,
+        retained: false,
+        root,
+        space_id,
+    };
+    g.objs.note_vas_used(slot);
+}
+
+#[cfg(test)]
 pub(crate) fn seed_test_channel(
     g: &mut Ga10xGpu,
     client: u32,
