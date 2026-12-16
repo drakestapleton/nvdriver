@@ -982,6 +982,7 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
     }
     if global {
         g.objs.unretired_vas_oom = false;
+        crate::ga10x_scrub::on_vas_retired(g, 0, 0);
     }
     if !remaining && !g.objs.unretired_vas_oom {
         // Keep pre-reserved quarantine capacity while VA roots may still be live so a later
@@ -1217,6 +1218,7 @@ fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
         g.objs.retired_vas[slot] = (root, space_id);
         g.objs.next_retired_vas = (slot + 1) % MAX_VAS;
     }
+    crate::ga10x_scrub::on_vas_retired(g, root, space_id);
 }
 
 #[inline(never)]
