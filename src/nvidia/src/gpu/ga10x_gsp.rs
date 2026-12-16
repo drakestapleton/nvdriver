@@ -643,6 +643,7 @@ pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 pub enum VfTlbInvalidate {
     AllPdbs,
     VideoPdb(u64),
+    SysmemPdb(u64),
     TuringBar1(u64),
     AmpereBar1(u64),
 }
@@ -659,21 +660,23 @@ impl VfTlbInvalidate {
     ) -> core::result::Result<(), E> {
         const PDB: u32 = 0xb8_30a0;
         const UPPER_PDB: u32 = 0xb8_30a4;
+        const PDB_APERTURE_SYS_MEM: u32 = 1 << 1;
         const TRIGGER_ALL_VA: u32 = 0x8000_0001;
         const ALL_PDBS: u32 = 1 << 1;
         const HUBTLB_ONLY: u32 = 1 << 2;
         const NON_LINK_TLBS: u32 = 2 << 15;
 
-        let (pdb, command) = match self {
-            Self::AllPdbs => (None, TRIGGER_ALL_VA | ALL_PDBS),
-            Self::VideoPdb(pdb) => (Some(pdb), TRIGGER_ALL_VA),
-            Self::TuringBar1(pdb) => (Some(pdb), crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
-            Self::AmpereBar1(pdb) => (Some(pdb), TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
+        let (pdb, aperture_bit, command) = match self {
+            Self::AllPdbs => (None, 0, TRIGGER_ALL_VA | ALL_PDBS),
+            Self::VideoPdb(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA),
+            Self::SysmemPdb(pdb) => (Some(pdb), PDB_APERTURE_SYS_MEM, TRIGGER_ALL_VA),
+            Self::TuringBar1(pdb) => (Some(pdb), 0, crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
+            Self::AmpereBar1(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
         };
         wait()?;
         if let Some(pdb) = pdb {
-            // ADDR starts at bit 4, with VRAM aperture (bit 1) clear.
-            write(PDB, ((pdb >> 12) as u32) << 4);
+            // ADDR starts at bit 4; APERTURE (bit 1) is 0 for VID_MEM and 1 for SYS_MEM (`dev_vm.h:121-124`).
+            write(PDB, (((pdb >> 12) as u32) << 4) | aperture_bit);
             write(UPPER_PDB, ((pdb >> 40) as u32) & 0xf_ffff);
         }
         write(VF_MMU_INVALIDATE, command);
@@ -2756,6 +2759,11 @@ pub trait V3Tables {
     fn wr64(&mut self, pa: u64, v: u64);
     /// A zeroed 4 KiB table; `None` when there is no room.
     fn alloc_table(&mut self) -> Option<u64>;
+    /// `true` when page directory/table allocations reside in local VRAM (`PDE_APERTURE_VIDEO_MEMORY`),
+    /// `false` on `ZERO_FB` SoC GPUs where tables reside in coherent system memory.
+    fn tables_in_vidmem(&self) -> bool {
+        true
+    }
 }
 
 /// `va`'s entry in each MMU version 3 directory from the root down, as byte offsets: PD4 (VA 56), PD3 (55:47),
@@ -2801,9 +2809,10 @@ fn v3_split_sparse_pde<T: V3Tables>(t: &mut T, t_pa: u64, off: u64, depth: usize
         // the new 4 KiB page table.
         t.wr64(t_pa + off - 8, 0);
     }
+    let vidmem = t.tables_in_vidmem();
     t.wr64(
         t_pa + off,
-        mmu_v3::make_single_pde(Some((child, true)), false),
+        mmu_v3::make_single_pde(Some((child, vidmem)), false),
     );
     Some(child)
 }
@@ -2821,6 +2830,7 @@ pub fn v3_set_4k<T: V3Tables>(
     mut entry: impl FnMut(u64, u64) -> u64,
 ) -> core::result::Result<(), u64> {
     use crate::uvm::mmu_v3;
+    let vidmem = t.tables_in_vidmem();
     let mut pt_for = (u64::MAX, None);
     for i in 0..n {
         let cur = va + (i << 12);
@@ -2840,7 +2850,7 @@ pub fn v3_set_4k<T: V3Tables>(
                         let child = t.alloc_table().ok_or(i)?;
                         t.wr64(
                             t_pa + off,
-                            mmu_v3::make_single_pde(Some((child, true)), false),
+                            mmu_v3::make_single_pde(Some((child, vidmem)), false),
                         );
                         Some(child)
                     }
@@ -2867,6 +2877,7 @@ fn v3_ensure_dir<T: V3Tables>(
     target_depth: usize,
 ) -> core::result::Result<Option<u64>, ()> {
     use crate::uvm::mmu_v3;
+    let vidmem = t.tables_in_vidmem();
     let dirs = v3_dirs(va);
     let mut table = root;
     for &off in &dirs[..target_depth] {
@@ -2879,7 +2890,7 @@ fn v3_ensure_dir<T: V3Tables>(
             let child = t.alloc_table().ok_or(())?;
             t.wr64(
                 table + off,
-                mmu_v3::make_single_pde(Some((child, true)), false),
+                mmu_v3::make_single_pde(Some((child, vidmem)), false),
             );
             table = child;
         }
@@ -4151,6 +4162,76 @@ mod tests {
         }
         assert!(gr_ctx_buf_in_sysmem(false, 9));
         assert_eq!(gr_ctx_promote_phys_attr(gr_ctx_buf_in_sysmem(false, 9)), 5);
+
+        // GB20C (`boot42 = 0x1bc0_00a1`) resolves to `Gb20y` (`ZERO_FB`), while GB202 stays `Gb20x`.
+        let gb20c = BootId::decode(0x1bc0_00a1, 0x1bc0_00a1);
+        let gb20c_fam = GspFirmwareChipFamily::from_boot_id(&gb20c);
+        assert_eq!(gb20c_fam, Gb20y);
+        assert!(is_zero_fb_family(gb20c_fam));
+        let gb20c_wp = wpr_params_for_profile(&gb20c.profile().expect("GB20C profile"), false);
+        assert_eq!(
+            (
+                gb20c_wp.frts_size,
+                gb20c_wp.non_wpr_heap_size,
+                gb20c_wp.pmu_reserved_size
+            ),
+            (0, 0, 0)
+        );
+        let gb202 = BootId::decode(0x1b20_00a1, 0x1b20_00a1);
+        let gb202_fam = GspFirmwareChipFamily::from_boot_id(&gb202);
+        assert_eq!(gb202_fam, Gb20x);
+        assert!(!is_zero_fb_family(gb202_fam));
+
+        // VfTlbInvalidate::SysmemPdb sets bit 1 (`APERTURE_SYS_MEM`) while VideoPdb leaves it clear.
+        let mut sys_writes = Vec::new();
+        VfTlbInvalidate::SysmemPdb(0x1_2345_6000)
+            .issue(|| Ok::<(), ()>(()), |r, v| sys_writes.push((r, v)))
+            .unwrap();
+        assert_eq!(sys_writes[0].0, 0xb8_30a0);
+        assert_eq!(sys_writes[0].1 & 0x2, 0x2);
+        let mut vid_writes = Vec::new();
+        VfTlbInvalidate::VideoPdb(0x1_2345_6000)
+            .issue(|| Ok::<(), ()>(()), |r, v| vid_writes.push((r, v)))
+            .unwrap();
+        assert_eq!(vid_writes[0].0, 0xb8_30a0);
+        assert_eq!(vid_writes[0].1 & 0x2, 0);
+
+        // MMU v3 `V3Tables` with `tables_in_vidmem() == false` emits coherent-sysmem PDEs.
+        struct SysV3Mem {
+            next: u64,
+            words: std::collections::BTreeMap<u64, u64>,
+        }
+        impl V3Tables for SysV3Mem {
+            fn rd64(&self, pa: u64) -> u64 {
+                *self.words.get(&pa).unwrap_or(&0)
+            }
+            fn wr64(&mut self, pa: u64, v: u64) {
+                self.words.insert(pa, v);
+            }
+            fn alloc_table(&mut self) -> Option<u64> {
+                let pa = self.next;
+                self.next += 0x1000;
+                Some(pa)
+            }
+            fn tables_in_vidmem(&self) -> bool {
+                false
+            }
+        }
+        let mut sys_mem = SysV3Mem {
+            next: 0x2000_0000,
+            words: std::collections::BTreeMap::new(),
+        };
+        let root = sys_mem.alloc_table().unwrap();
+        v3_set_4k(&mut sys_mem, root, 0x1000_0000, 1, true, |_, _| {
+            mmu_v3::make_rm_pte(0x8000_0000, true, 0, false, false)
+        })
+        .unwrap();
+        let pd4_entry = sys_mem.rd64(root);
+        assert_eq!(
+            pd4_entry & mmu_v3::PDE_APERTURE_SYSTEM_NON_COHERENT_MEMORY,
+            mmu_v3::PDE_APERTURE_SYSTEM_COHERENT_MEMORY
+        );
+        assert!(mmu_v3::pde_child(pd4_entry).is_some());
     }
 
     #[test]
