@@ -11,7 +11,16 @@ rustup component add rust-src
 RUSTC_BOOTSTRAP=1 cargo -Zbuild-std=core build --locked --release --target aarch64-unknown-none -p nv-rs-abi
 ```
 
-The normal `make modules` build uses that cache offline. It builds a private sysroot for each kernel flag set and uses the same sysroot for the codegen audit. A missing cache entry stops the build. The module checker still rejects x18 writes, NEON/FP use, memory helper calls and excessive stack frames. A successful build establishes no hardware result.
+The normal `make modules` build and standalone codegen audits use that cache offline. Each configuration gets a private sysroot. Make prepares its `core` and `compiler_builtins` before the first Rust compilation, even when an audit runs before `make modules`. A missing Cargo cache entry stops the build.
+
+To exercise both direct compilation paths on an ARM64 SCS host, run these commands in a fresh checkout after populating the Cargo cache. The nonempty flag selects the architecture audit's direct compilation path.
+
+```sh
+make -f tests/software-manager/codegen.mk
+RUST_KERNEL_EXTRA_FLAGS=-Cdebuginfo=0 sh tools/test_gpu_arch_codegen.sh
+```
+
+The module checker still rejects x18 writes, NEON/FP use, memory helper calls and excessive stack frames. A successful build establishes no hardware result.
 
 ## Stock-parity version-independent patterns
 
