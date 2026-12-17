@@ -162,13 +162,20 @@ pub(crate) fn on_vas_retired(g: &mut Ga10xGpu, root: u64, space_id: u64) {
 /// invalidation failed and remains quarantined (ignoring unrelated clients' quarantined spaces).
 #[inline(never)]
 fn release_resources(g: &mut Ga10xGpu) -> bool {
+    if g.scrub.vas_root == 0
+        && let Some((root, space_id)) = objs::vas_root_and_space_id(g, SCRUB_CLIENT, SCRUB_VAS)
+    {
+        g.scrub.vas_root = root;
+        g.scrub.vas_space_id = space_id;
+    }
     if !objs::release_kernel_vas(g, SCRUB_CLIENT, SCRUB_VAS) {
         g.scrub.vas_unretired = true;
         return false;
     }
     if g.scrub.vas_unretired {
-        let _ = objs::retry_unretired_vas(g, g.scrub.vas_root, g.scrub.vas_space_id);
-        if g.scrub.vas_unretired {
+        if !objs::retry_unretired_vas_scoped(g, g.scrub.vas_root, g.scrub.vas_space_id)
+            || g.scrub.vas_unretired
+        {
             return false;
         }
     }
@@ -872,15 +879,17 @@ fn destruct_wait(g: &mut Ga10xGpu) -> (bool, Option<u32>) {
 #[inline(never)]
 pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
     let (waited, reached) = destruct_wait(g);
-    let client_stopped = if g.scrub.state != STATE_UNINIT
+    if g.scrub.state != STATE_UNINIT
         || g.scrub.client_live
         || g.scrub.ring.live
         || scrub_vas_unretired(g)
     {
-        retire(g)
-    } else {
-        true
-    };
+        let _ = retire(g);
+    }
+    // RMAPI handoff only depends on whether GSP-RM confirmed `SCRUB_CLIENT` stopped so no CE
+    // writes remain in flight; if `SCRUB_VAS` TLB invalidation failed, `retire` retains the DMA
+    // ring until `gsp.fini()` confirms `dma_closed`.
+    let client_stopped = !g.scrub.client_live;
     ScrubDown {
         client_stopped,
         waited,
@@ -1000,13 +1009,58 @@ mod tests {
                 );
                 assert!(!rearm(g), "rearm must refuse while SCRUB_VAS is still quarantined");
 
-                // 4. Once TLB invalidate unstucks, retiring SCRUB_VAS releases the ring cleanly.
+                // 4. Once TLB invalidate unstucks, retiring SCRUB_VAS releases the ring cleanly
+                // without draining unrelated clients' quarantined VAS or clearing
+                // `unretired_vas_oom`.
+                objs::set_test_unretired_vas_oom(g, true);
                 unsafe { fixture_tlb_invalidate_stuck(false) };
                 assert!(retire(g));
                 assert!(retired_clean(g));
                 assert!(!unclean(g));
                 assert!(!g.scrub.ring.live);
+                // `unretired_vas_oom` must still be set until cleared below.
+                assert!(objs::is_vas_space_unretired(g, 0x9999_0000, 0x1));
+                objs::set_test_unretired_vas_oom(g, false);
                 assert!(!objs::is_vas_space_unretired(g, scrub_root_2, scrub_sid_2));
+                assert!(
+                    objs::is_vas_space_unretired(g, other_root, other_sid),
+                    "scrubber scoped retry must not drain unrelated client's quarantined VAS under OOM"
+                );
+
+                // 4b. On teardown, a stuck SCRUB_VAS invalidation retains the DMA ring while still
+                // reporting `client_stopped == true` to RMAPI once `SCRUB_CLIENT` has stopped.
+                let scrub_root_td = 0x3_0000_u64;
+                objs::seed_test_vas(
+                    g,
+                    1,
+                    SCRUB_CLIENT,
+                    SCRUB_DEVICE,
+                    SCRUB_VAS,
+                    scrub_root_td,
+                    0x3333,
+                );
+                g.scrub.vas_root = 0; // Also verify partial-init root capture before release.
+                g.scrub.vas_space_id = 0;
+                g.scrub.vas_unretired = false;
+                g.scrub.client_live = false;
+                g.scrub.state = STATE_ACTIVE;
+                g.sys
+                    .alloc_dma_buf(&mut g.scrub.ring, 0x1000)
+                    .expect("alloc test scrub ring teardown");
+                unsafe { fixture_tlb_invalidate_stuck(true) };
+                let down = teardown(g);
+                assert!(
+                    down.client_stopped,
+                    "teardown must report client_stopped when SCRUB_CLIENT stopped despite VAS quarantine"
+                );
+                assert!(
+                    g.scrub.ring.live,
+                    "teardown must still retain DMA ring while SCRUB_VAS invalidation is stuck"
+                );
+                assert_eq!(g.scrub.vas_root, scrub_root_td);
+                unsafe { fixture_tlb_invalidate_stuck(false) };
+                assert!(retire(g));
+                assert!(!g.scrub.ring.live);
 
                 // 5. If an unrelated global `retry_unretired_vas(g, 0, 0)` retires SCRUB_VAS
                 // (even with space_id == 0) and another client subsequently reuses the same
