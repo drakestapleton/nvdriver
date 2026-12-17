@@ -3027,7 +3027,7 @@ pub(crate) fn stop_channel(
 
 /// UVM_REGISTER_CHANNEL: runlist, group index, and the context buffers UVM maps into the VA space, by PROMOTE_CTX
 /// id (as NVIDIA's UVM bound them on this card: MAIN 0, PM 1, PATCH 2 of the group; BUNDLE_CB 3, PAGEPOOL 4,
-/// ATTRIBUTE_CB 5, RTV_CB 6, FECS_EVENT 9 (system memory: bit 63 of the address), PRIV_ACCESS_MAP 10,
+/// ATTRIBUTE_CB 5, RTV_CB 6, FECS_EVENT 9, PRIV_ACCESS_MAP 10,
 /// UNRESTRICTED_PRIV_ACCESS_MAP 11 of the GPU).
 #[inline(never)]
 pub(crate) fn channel_info(
@@ -3044,13 +3044,23 @@ pub(crate) fn channel_info(
     let runlist = g.engine_topology().uvm_runlist(if tsg.engine != 0 { tsg.engine } else { 1 });
     let mut k = 0usize;
     if tsg.ctx_promoted {
+        // Retain the aperture used for PROMOTE_CTX. UVM consumes bit 63 as
+        // a sysmem tag, stripping it before encoding the DMA address.
+        let zero_fb = g.is_zero_fb();
+        let descriptor = |id: u16, addr: u64| {
+            if addr != 0 && fw::gr_ctx_buf_in_sysmem(zero_fb, id) {
+                addr | (1u64 << 63)
+            } else {
+                addr
+            }
+        };
         for (id, sz) in [
             (0u32, fw::align_up(tsg.ctx_size[0], 0x1000)),
             (1, fw::align_up(tsg.ctx_size[1], 0x1000)),
             (2, fw::align_up(tsg.ctx_size[2], 0x1000)),
         ] {
             ids[k] = id;
-            pa[k] = tsg.ctx[id as usize];
+            pa[k] = descriptor(id as u16, tsg.ctx[id as usize]);
             size[k] = sz;
             k += 1;
         }
@@ -3059,7 +3069,7 @@ pub(crate) fn channel_info(
                 continue;
             }
             ids[k] = id as u32;
-            pa[k] = g.gr_global_pa[id] | if id == 9 { 1 << 63 } else { 0 };
+            pa[k] = descriptor(id as u16, g.gr_global_pa[id]);
             size[k] = g.gr_global_size[id];
             k += 1;
         }
@@ -3319,6 +3329,45 @@ pub(crate) fn seed_test_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_gr_buffers_preserve_aperture_for_uvm() {
+        use nv_rs_core::uvm::{mmu_v2, mmu_v3};
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                seed_test_channel(g, 1, 2, 0, 0);
+                g.objs.chan[0].tsg = 3;
+                g.objs.tsg[0].client = 1;
+                g.objs.tsg[0].handle = 3;
+                g.objs.tsg[0].ctx_promoted = true;
+                g.objs.tsg[0].ctx = [0x1000, 0x2000, 0x3000];
+                g.objs.tsg[0].ctx_size = [0x1000; 3];
+                g.objs.note_tsg_used(0);
+                for id in [3usize, 4, 5, 6, 9, 10, 11] {
+                    g.gr_global_pa[id] = (id as u64 + 1) << 12;
+                    g.gr_global_size[id] = 0x1000;
+                }
+                for zero_fb in [false, true] {
+                    g.mem.zero_fb = zero_fb;
+                    let (mut ids, mut pa, mut sizes) = ([0; 12], [0; 12], [0; 12]);
+                    let (_, _, n) = channel_info(g, 1, 2, &mut ids, &mut pa, &mut sizes).unwrap();
+                    assert_eq!(&ids[..n], &[0, 1, 2, 3, 4, 5, 6, 9, 10, 11]);
+                    for i in 0..n {
+                        let id = ids[i];
+                        let phys = pa[i] & !(1u64 << 63);
+                        let pte = mmu_v2::channel_resource_pte(id, phys, pa[i] >> 63 == 0);
+                        let v3 = crate::gsp_route::ga10x_kind(pte, true);
+                        assert_eq!(v3 & mmu_v3::PDE_ADDRESS, (u64::from(id) + 1) << 12);
+                        let aperture = if zero_fb || id == 9 { 2 } else { 0 };
+                        assert_eq!((v3 >> 1) & 3, aperture, "zero_fb={zero_fb}, id={id}");
+                        assert_ne!(pte & mmu_v2::PTE_PRIVILEGE_TRUE, 0);
+                        assert_eq!(pte & mmu_v2::PTE_READ_ONLY_TRUE != 0, matches!(id, 10 | 11));
+                    }
+                }
+            });
+        });
+    }
 
     #[test]
     fn retained_default_va_gsp_handle_blocks_unconfirmed_reuse_and_reconciles_when_absent() {
