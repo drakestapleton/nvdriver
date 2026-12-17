@@ -870,6 +870,8 @@ pub(crate) struct NvencOverflowSlot {
 /// One GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xGpu {
     pub gpu_id: u32,
+    /// Linux PAGE_SIZE used by nv_rs_rmapi_os_page_dma, independent of GPU pages.
+    pub host_page_size: u64,
     pub pci: *mut c_void,
     gsp: *mut Ga10xGsp,
     pub mem: Ga10xMem,
@@ -3868,6 +3870,7 @@ impl Ga10xGpu {
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
             return Err(ENODEV);
         }
+        self.host_page_size = pci.page_size;
         // GSP boot succeeded and the existing owner has obtained these facts.
         unsafe { (*self.gsp).observe_startup(&pci, &info) };
         let ga100 = self.boot_id().profile().is_some_and(|p| {

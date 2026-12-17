@@ -7013,8 +7013,16 @@ pub(crate) fn free_channel_groups_of_gpu(node: &mut Node, engine: &mut dyn Engin
     }
 }
 
+/// The DMA adapter takes a Linux page index. USERD offsets are in bytes.
+fn userd_host_page(offset: u64, page_size: u64) -> Option<(u64, u64)> {
+    if page_size < 4096 || !page_size.is_power_of_two() {
+        return None;
+    }
+    Some((offset >> page_size.trailing_zeros(), offset & (page_size - 1)))
+}
+
 /// `AMPERE_CHANNEL_GPFIFO_A`: USERD = hUserdMemory[0] + userdOffset[0] (+0x20 / +0x40 on 580, +0x24 / +0x48 on 615:
-/// [`objs::channel_layout`]), which must be video memory with the 512-byte USERD inside it; the error notifier =
+/// [`objs::channel_layout`]), in video memory or ZERO_FB system memory; the error notifier =
 /// hObjectError (+0), its first system-memory page. 615's `kchannelConstruct_IMPL` first refuses a nonzero
 /// `subDeviceId` that is not one-hot within `NVA06F_DMA_SUBDEVICE_MASK` (INVALID_ARGUMENT).
 #[inline(never)]
@@ -7078,14 +7086,18 @@ fn channel(
                     .is_some_and(|end| end <= mem_size)
                 && ((userd_off & 0xfff) + 0x200) <= 0x1000 =>
         {
+            let Some((index, within)) = userd_host_page(userd_off, g.host_page_size) else {
+                return Ok(ST_INVALID_STATE);
+            };
             let mut dma_pa = 0u64;
-            if unsafe {
-                nv_rs_rmapi_os_page_dma(g.gpu_id, pages, userd_off >> 12, &mut dma_pa)
-            } != 0
+            if unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, pages, index, &mut dma_pa) } != 0
             {
                 return Ok(ST_INVALID_ARGUMENT);
             }
-            (dma_pa.saturating_add(userd_off & 0xfff), false)
+            let Some(addr) = dma_pa.checked_add(within) else {
+                return Ok(ST_INVALID_ARGUMENT);
+            };
+            (addr, false)
         }
         other => {
             // kind: 0 no memory object, 1 video, 2 register, 3 system, 4 virtual, 5 other
@@ -13172,6 +13184,16 @@ mod tests {
     use super::*;
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+
+    #[test]
+    fn zero_fb_userd_uses_native_dma_pages() {
+        assert_eq!(userd_host_page(0x1000, 0x1000), Some((1, 0)));
+        assert_eq!(userd_host_page(0x1000, 0x10000), Some((0, 0x1000)));
+        assert_eq!(userd_host_page(0x11e00, 0x4000), Some((4, 0x1e00)));
+        assert_eq!(userd_host_page(0x11e00, 0x10000), Some((1, 0x1e00)));
+        assert_eq!(userd_host_page(0, 0), None);
+        assert_eq!(userd_host_page(0, 0x1800), None);
+    }
 
     #[test]
     fn mapper_rejects_reused_operands_and_notifies_without_another_submit() {
