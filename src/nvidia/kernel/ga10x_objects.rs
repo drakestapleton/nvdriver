@@ -1840,15 +1840,13 @@ const GOLD_VAS: u32 = 0xbaba_0042;
 const GOLD_CHAN: u32 = 0xbaba_0045;
 const GOLD_GR: u32 = 0xbaba_0046;
 
-/// A golden attempt's temporaries (0: none): main, patch, instance block and USERD in video memory, the method buffer
-/// in system memory. `held`: the free of that attempt's golden client failed, so GSP-RM may still have the client, its
-/// VA space (with our tables) and these buffers.
+/// A golden attempt's pool ranges (main, patch, instance and USERD) and separate system method buffer.
+/// `held` records possible firmware use. Only a failed client free leaves a held attempt in g.golden_held.
 #[derive(Clone, Copy)]
 pub(crate) struct GoldenTemps {
     held: bool,
     chid: u32,
-    vid: [u64; 4],
-    vid_size: [u64; 4],
+    pages: [(u64, u64); 4],
     mthd: u64,
     mthd_size: u64,
 }
@@ -1878,7 +1876,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
         }
         ga10x_gsp::note(
             g.pci,
-            b"golden: earlier client freed, its memory released\0",
+            b"golden: earlier client freed\0",
             0,
             0,
             0,
@@ -1943,15 +1941,14 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
         }
     };
     let t = GoldenTemps {
-        held: false,
+        held: client,
         chid: reserved_chid,
-        vid: [
-            main.unwrap_or(0),
-            patch.unwrap_or(0),
-            inst.unwrap_or(0),
-            userd.unwrap_or(0),
+        pages: [
+            (main.unwrap_or(0), ctx[0]),
+            (patch.unwrap_or(0), ctx[2]),
+            (inst.unwrap_or(0), 0x1000),
+            (userd.unwrap_or(0), 0x1000),
         ],
-        vid_size: [ctx[0], ctx[2], 0x1000, 0x1000],
         mthd: mthd.unwrap_or(0),
         mthd_size: size,
     };
@@ -1972,7 +1969,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
                 0,
                 0,
             );
-            g.golden_held = GoldenTemps { held: true, ..t };
+            g.golden_held = t;
         }
     }
     r
@@ -1985,9 +1982,14 @@ fn golden_release(g: &mut Ga10xGpu, t: GoldenTemps) {
     if t.chid != 0 {
         g.objs.chid_set(t.chid as usize, false);
     }
-    for (pa, sz) in t.vid.into_iter().zip(t.vid_size) {
-        if pa != 0 && sz != 0 {
-            g.mem.free(pa, sz);
+    // A confirmed client free, including a retry, does not evict ZERO_FB lines from GPU L2.
+    if t.held {
+        g.mem.retire_channel_pages(&t.pages);
+    } else {
+        for (pa, sz) in t.pages {
+            if pa != 0 && sz != 0 {
+                g.mem.free(pa, sz);
+            }
         }
     }
     if t.mthd != 0 {
@@ -3307,8 +3309,7 @@ pub(crate) fn seed_test_channel(
 mod tests {
     use super::*;
 
-    #[test]
-    fn failed_zero_fb_eviction_retains_falcon_and_instance_pages() {
+    fn with_zero_fb_pool(test: impl FnOnce(&mut Ga10xGpu)) {
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut c_void;
             fn fixture_pci_close(pci: *mut c_void) -> i32;
@@ -3320,24 +3321,55 @@ mod tests {
                 assert!(!pci.is_null());
                 g.sys.open(pci).unwrap();
                 g.mem.init_zero_fb(pci, fw::StaticInfo::default(), true, false, &mut g.sys).unwrap();
-                seed_test_channel(g, 1, 2, 0, 0);
-                let inst = g.mem.alloc(0x1000, 0x1000).unwrap();
-                let falcon = g.mem.alloc(0x2000, 0x1000).unwrap();
-                g.objs.chan[0].inst = inst;
-                g.objs.chan[0].flcn_ctx_pa = falcon;
-                g.objs.chan[0].flcn_ctx_size = 0x2000;
-                let used = g.mem.int_used;
-                // No XAL transport in this fixture. Neither range may re-enter the pool.
-                chan_release(g, 0);
-                assert_eq!(g.mem.int_used, used);
-                let next = g.mem.alloc(0x1000, 0x1000).unwrap();
-                assert_ne!(next, inst);
-                assert!(!(falcon..falcon + 0x2000).contains(&next));
+                test(g);
                 g.mem.fini();
                 g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
                 assert!(g.sys.close());
                 assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
             });
+        });
+    }
+
+    #[test]
+    fn failed_zero_fb_eviction_retains_golden_pages() {
+        with_zero_fb_pool(|g| {
+            for held in [false, true] {
+                let before = g.mem.int_used;
+                let pages = [(); 4].map(|_| (g.mem.alloc(0x1000, 0x1000).unwrap(), 0x1000));
+                let used = g.mem.int_used;
+                let temps = GoldenTemps {
+                    held,
+                    chid: 0,
+                    pages,
+                    mthd: 0,
+                    mthd_size: 0,
+                };
+                golden_release(g, temps);
+                assert_eq!(g.mem.int_used, if held { used } else { before });
+                if held {
+                    let next = g.mem.alloc(0x1000, 0x1000).unwrap();
+                    assert!(pages.iter().all(|&(pa, _)| pa != next));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn failed_zero_fb_eviction_retains_falcon_and_instance_pages() {
+        with_zero_fb_pool(|g| {
+            seed_test_channel(g, 1, 2, 0, 0);
+            let inst = g.mem.alloc(0x1000, 0x1000).unwrap();
+            let falcon = g.mem.alloc(0x2000, 0x1000).unwrap();
+            g.objs.chan[0].inst = inst;
+            g.objs.chan[0].flcn_ctx_pa = falcon;
+            g.objs.chan[0].flcn_ctx_size = 0x2000;
+            let used = g.mem.int_used;
+            // No XAL transport in this fixture. Neither range may re-enter the pool.
+            chan_release(g, 0);
+            assert_eq!(g.mem.int_used, used);
+            let next = g.mem.alloc(0x1000, 0x1000).unwrap();
+            assert_ne!(next, inst);
+            assert!(!(falcon..falcon + 0x2000).contains(&next));
         });
     }
 
@@ -4015,8 +4047,7 @@ mod tests {
                 let held = GoldenTemps {
                     held: true,
                     chid: chid as u32,
-                    vid: [0; 4],
-                    vid_size: [0; 4],
+                    pages: [(0, 0); 4],
                     mthd: 0,
                     mthd_size: 0,
                 };
@@ -4050,8 +4081,7 @@ mod tests {
                     g.golden_held = GoldenTemps {
                         held: true,
                         chid: 1,
-                        vid: [0; 4],
-                        vid_size: [0; 4],
+                        pages: [(0, 0); 4],
                         mthd: 0,
                         mthd_size: 0,
                     };
