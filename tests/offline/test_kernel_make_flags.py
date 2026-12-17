@@ -128,6 +128,8 @@ class KernelMakeFlagsTests(unittest.TestCase):
         self.assertEqual(self.library.read_bytes(), original)
 
     def test_arm64_scs_uses_fixed_x18_without_unsupported_sanitizer(self):
+        for name in ("NV_RS_KERNEL_SCS", "NV_RS_KERNEL_ARM64_PAC", "NV_RS_KERNEL_ARM64_BTI"):
+            self.env.pop(name, None)
         for name in ("rust-toolchain.toml", "Cargo.lock"):
             shutil.copyfile(ROOT / name, self.root / name)
         cargo = self.root / "record-cargo"
