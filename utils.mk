@@ -40,6 +40,11 @@ RUST_KERNEL_FLAGS := --edition=2024 --crate-type=lib --target=$(RUST_KERNEL_TARG
     --emit=obj -C opt-level=2 -C panic=abort -C relocation-model=static \
     -C code-model=small -C target-feature=-neon -C force-frame-pointers=yes \
     -C overflow-checks=yes -C debuginfo=1
+# Keep bounded aggregate copies in the Rust object. LLVM's AArch64 defaults
+# lower even medium-sized struct moves to kernel libcalls. The object gate
+# still rejects any surviving calls and any oversized stack frame.
+RUST_KERNEL_FLAGS += -Cllvm-args=--max-store-memcpy=4096 -Cllvm-args=--max-store-memset=4096 \
+    -Cllvm-args=--max-store-memmove=32 -Cllvm-args=--disable-memcpy-idiom -Cllvm-args=--disable-memmove-idiom
 NV_RS_ARM64_ABI_MISMATCH :=
 NV_RS_KERNEL_ARM64_BTI ?= $(if $(shell grep -q '^CONFIG_ARM64_BTI_KERNEL=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 NV_RS_KERNEL_ARM64_PAC ?= $(if $(shell grep -q '^CONFIG_ARM64_PTR_AUTH_KERNEL=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
@@ -170,6 +175,13 @@ ifeq ($(strip $(RUST_BINUTILS_KEY)),)
 $(error Cannot compute RUST_BINUTILS_KEY)
 endif
 RUST_KERNEL_RLIB_DIR := $(ROOT)/target/kernel-rlib/$(RUST_CONFIG_KEY)
+ifeq ($(RUST_KERNEL_TARGET)-$(NV_RS_KERNEL_SCS),aarch64-unknown-none-1)
+# The distributed core may use x18 even if every local crate reserves it.
+# The configuration key above already includes the compiler and target flags.
+NV_RS_ARM_SYSROOT := $(RUST_KERNEL_RLIB_DIR)/sysroot
+NV_RS_ARM_STD_FLAGS := $(filter-out --edition=% --crate-type=% --target=% --emit=%,$(RUST_KERNEL_FLAGS)) -Cembed-bitcode=yes
+RUST_KERNEL_FLAGS += --sysroot=$(NV_RS_ARM_SYSROOT)
+endif
 # Explicit absolute targets work before OUT is assigned by src/nvidia/Makefile.
 # EXTRA_PREREQS preserves the original first prerequisite used by rustc $<.
 # Changed receipts invalidate every Rust artifact using the selected configuration and compiler flags.

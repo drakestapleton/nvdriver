@@ -128,6 +128,16 @@ class KernelMakeFlagsTests(unittest.TestCase):
         self.assertEqual(self.library.read_bytes(), original)
 
     def test_arm64_scs_uses_fixed_x18_without_unsupported_sanitizer(self):
+        for name in ("rust-toolchain.toml", "Cargo.lock"):
+            shutil.copyfile(ROOT / name, self.root / name)
+        cargo = self.root / "record-cargo"
+        cargo.write_text(
+            '#!/bin/sh\nset -eu\nfor out do :; done\nmkdir -p "$out"\n'
+            'printf "%s\\n" "$RUSTFLAGS" > "$out/libcore-test.rlib"\n'
+            'touch "$out/libcompiler_builtins-test.rlib"\n'
+        )
+        cargo.chmod(0o755)
+        self.env["CARGO"] = str(cargo)
         (self.root / "headers/.config").write_text(
             "CONFIG_ARM64_PTR_AUTH_KERNEL=y\nCONFIG_SHADOW_CALL_STACK=y\n"
         )
@@ -135,6 +145,12 @@ class KernelMakeFlagsTests(unittest.TestCase):
         flags = self.library.read_text().splitlines()
         self.assertIn("branch-protection=pac-ret", flags)
         self.assertIn("fixed-x18", flags)
+        root = Path(next(f.split("=", 1)[1] for f in flags if f.startswith("--sysroot=")))
+        core = root / "lib/rustlib/aarch64-unknown-none/lib/libcore.rlib"
+        self.assertIn("-Z fixed-x18", core.read_text())
+        self.assertIn("-Cllvm-args=--max-store-memcpy=4096", flags)
+        self.assertIn("-Cllvm-args=--max-store-memset=4096", flags)
+        self.assertIn("-Cllvm-args=--max-store-memmove=32", flags)
         self.assertIn("unsafe-allow-abi-mismatch=branch-protection,fixed-x18", flags)
         self.assertNotIn("sanitizer=shadow-call-stack", flags)
         self.assertNotIn("target-feature=+reserve-x18", flags)
