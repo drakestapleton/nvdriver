@@ -5780,7 +5780,13 @@ fn publish_heap_locked(gpu_id: u32) -> Option<(bool, u64)> {
         let (base, last, uuid) = (g.mem.client_base, g.mem.client_last, g.mem.info.uuid);
         let (mobile, gcx) = (g.mem.info.is_mobile, g.mem.info.gcx);
         let bar1_state = (g.dyn_bar1.is_active(), g.mem.bar1_mapped);
-        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile, gcx) };
+        // R580 g_gpu_nvoc.c: GB20B/C have SDM, GB10B is iGPU only.
+        use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+        let display = g.mem.zero_fb.then(|| {
+            g.mem.has_display
+                && GspFirmwareChipFamily::from_boot_id(&g.boot_id()) == GspFirmwareChipFamily::Gb20y
+        });
+        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile, display, gcx) };
         start_client_heap_scrub(gpu_id, g, base, last);
         Some(bar1_state)
     } else {
