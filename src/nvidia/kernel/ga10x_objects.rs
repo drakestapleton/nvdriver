@@ -1308,7 +1308,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     g.objs.chan_mem_remove(old_client, old_userd_mem);
     g.objs.chan_mem_remove(old_client, old_err_mem);
     g.objs.shrink_chan_end();
-    g.mem.free(inst, 0x1000);
+    g.mem.retire_channel_pages(&[(inst, 0x1000)]);
 }
 #[inline(never)]
 fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) {
@@ -1350,11 +1350,9 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
         unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
     }
     if ctx_promoted {
-        for k in 0..3 {
-            if ctx[k] != 0 && ctx_size[k] != 0 {
-                g.mem.free(ctx[k], ctx_size[k]);
-            }
-        }
+        g.mem.retire_channel_pages(&[
+            (ctx[0], ctx_size[0]), (ctx[1], ctx_size[1]), (ctx[2], ctx_size[2]),
+        ]);
     }
     let t = &mut g.objs.tsg[i];
     t.handle = 0;
