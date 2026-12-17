@@ -1292,9 +1292,9 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
                 let _ = g.mem.tlb_invalidate(root);
             }
         }
-        g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
     }
-    let inst = c.inst;
+    // Keep the Falcon context and instance reserved together until eviction succeeds.
+    let pages = [(c.inst, 0x1000), (c.flcn_ctx_pa, c.flcn_ctx_size)];
     let old_client = c.client;
     let old_userd_mem = c.userd_mem;
     let old_err_mem = c.err_mem;
@@ -1329,7 +1329,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     g.objs.chan_mem_remove(old_client, old_userd_mem);
     g.objs.chan_mem_remove(old_client, old_err_mem);
     g.objs.shrink_chan_end();
-    g.mem.retire_channel_pages(&[(inst, 0x1000)]);
+    g.mem.retire_channel_pages(&pages);
 }
 #[inline(never)]
 fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) {
@@ -3327,6 +3327,40 @@ pub(crate) fn seed_test_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_zero_fb_eviction_retains_falcon_and_instance_pages() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+        }
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                let pci = unsafe { fixture_pci_create() };
+                assert!(!pci.is_null());
+                g.sys.open(pci).unwrap();
+                g.mem.init_zero_fb(pci, fw::StaticInfo::default(), true, false, &mut g.sys).unwrap();
+                seed_test_channel(g, 1, 2, 0, 0);
+                let inst = g.mem.alloc(0x1000, 0x1000).unwrap();
+                let falcon = g.mem.alloc(0x2000, 0x1000).unwrap();
+                g.objs.chan[0].inst = inst;
+                g.objs.chan[0].flcn_ctx_pa = falcon;
+                g.objs.chan[0].flcn_ctx_size = 0x2000;
+                let used = g.mem.int_used;
+                // No XAL transport in this fixture. Neither range may re-enter the pool.
+                chan_release(g, 0);
+                assert_eq!(g.mem.int_used, used);
+                let next = g.mem.alloc(0x1000, 0x1000).unwrap();
+                assert_ne!(next, inst);
+                assert!(!(falcon..falcon + 0x2000).contains(&next));
+                g.mem.fini();
+                g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
+                assert!(g.sys.close());
+                assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            });
+        });
+    }
 
     #[test]
     fn retained_gr_buffers_preserve_aperture_for_uvm() {
