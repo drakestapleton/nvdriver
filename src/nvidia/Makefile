@@ -28,6 +28,29 @@ KERNEL_SRC := $(shell find kernel -name '*.rs')
 .PHONY: all rlibs clean
 all: $(OUT)/nv-rust.o_binary
 rlibs: $(RLIB_DIR)/libnv_rs_abi.rlib $(RLIB_DIR)/libnv_rs_core.rlib
+ifneq ($(NV_RS_ARM_SYSROOT),)
+# Build in a private directory so stale archives cannot enter this sysroot.
+# Enough codegen units keep the weak C builtins in separable archive members
+# for prepare_kernel_archive.py. Never change rustup's installed libraries.
+CARGO ?= cargo
+$(RLIB_DIR)/libnv_rs_abi.rlib: $(NV_RS_ARM_SYSROOT)/.ready
+$(NV_RS_ARM_SYSROOT)/.ready: Makefile $(ROOT)/utils.mk $(ROOT)/rust-toolchain.toml $(ROOT)/Cargo.lock
+	@set -eu; mkdir -p "$(RLIB_DIR)"; \
+	tmp=$$(mktemp -d "$(RLIB_DIR)/std.XXXXXXXX"); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	unset CARGO_ENCODED_RUSTFLAGS; \
+	RUSTC_BOOTSTRAP=1 RUSTC="$(RUSTC)" CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1024 \
+	RUSTFLAGS="$(NV_RS_ARM_STD_FLAGS)" \
+	"$(CARGO)" -Zbuild-std=core build --locked --offline --release -p nv-rs-abi \
+	    --target $(RUST_KERNEL_TARGET) --target-dir "$$tmp/build"; \
+	lib="$(NV_RS_ARM_SYSROOT)/lib/rustlib/$(RUST_KERNEL_TARGET)/lib"; \
+	mkdir -p "$$lib"; \
+	for name in core compiler_builtins; do \
+	    find "$$tmp/build" -name "lib$$name-*.rlib" -type f -exec cp {} "$$tmp/" \;; \
+	    set -- "$$tmp"/lib$$name-*.rlib; test "$$#" = 1; \
+	    mv -f "$$1" "$$lib/lib$$name.rlib"; \
+	done; touch "$@"
+endif
 $(RLIB_DIR)/libnv_rs_abi.rlib: $(ABI_SRC) Makefile $(ROOT)/utils.mk
 	@mkdir -p $(RLIB_DIR); \
 	tmp="$@.tmp.$$$$"; \
