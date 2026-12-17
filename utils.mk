@@ -175,22 +175,44 @@ ifeq ($(strip $(RUST_BINUTILS_KEY)),)
 $(error Cannot compute RUST_BINUTILS_KEY)
 endif
 RUST_KERNEL_RLIB_DIR := $(ROOT)/target/kernel-rlib/$(RUST_CONFIG_KEY)
+NV_RS_PRIOR_DEFAULT_GOAL := $(.DEFAULT_GOAL)
+NV_RS_ARM_SYSROOT_READY :=
 ifeq ($(RUST_KERNEL_TARGET)-$(NV_RS_KERNEL_SCS),aarch64-unknown-none-1)
 # The distributed core may use x18 even if every local crate reserves it.
 # The configuration key above already includes the compiler and target flags.
 NV_RS_ARM_SYSROOT := $(RUST_KERNEL_RLIB_DIR)/sysroot
 NV_RS_ARM_STD_FLAGS := $(filter-out --edition=% --crate-type=% --target=% --emit=%,$(RUST_KERNEL_FLAGS)) -Cembed-bitcode=yes
 RUST_KERNEL_FLAGS += --sysroot=$(NV_RS_ARM_SYSROOT)
+# Build in a private directory so stale archives cannot enter this sysroot.
+# Enough codegen units keep the weak C builtins in separable archive members
+# for prepare_kernel_archive.py. Never change rustup's installed libraries.
+CARGO ?= cargo
+NV_RS_ARM_SYSROOT_READY := $(NV_RS_ARM_SYSROOT)/.ready
+$(NV_RS_ARM_SYSROOT_READY): $(ROOT)/utils.mk $(ROOT)/rust-toolchain.toml $(ROOT)/Cargo.lock
+	@set -eu; cd "$(ROOT)"; mkdir -p "$(RUST_KERNEL_RLIB_DIR)"; \
+	tmp=$$(mktemp -d "$(RUST_KERNEL_RLIB_DIR)/std.XXXXXXXX"); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	unset CARGO_ENCODED_RUSTFLAGS; \
+	RUSTC_BOOTSTRAP=1 RUSTC="$(RUSTC)" CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1024 \
+	RUSTFLAGS="$(NV_RS_ARM_STD_FLAGS)" \
+	"$(CARGO)" -Zbuild-std=core build --locked --offline --release -p nv-rs-abi \
+	    --target $(RUST_KERNEL_TARGET) --target-dir "$$tmp/build"; \
+	lib="$(NV_RS_ARM_SYSROOT)/lib/rustlib/$(RUST_KERNEL_TARGET)/lib"; \
+	mkdir -p "$$lib"; \
+	for name in core compiler_builtins; do \
+	    find "$$tmp/build" -name "lib$$name-*.rlib" -type f -exec cp {} "$$tmp/" \;; \
+	    set -- "$$tmp"/lib$$name-*.rlib; test "$$#" = 1; \
+	    mv -f "$$1" "$$lib/lib$$name.rlib"; \
+	done; touch "$@"
 endif
 # Explicit absolute targets work before OUT is assigned by src/nvidia/Makefile.
 # EXTRA_PREREQS preserves the original first prerequisite used by rustc $<.
 # Changed receipts invalidate every Rust artifact using the selected configuration and compiler flags.
 ifeq ($(RUST_RECEIPT_DIR),$(ROOT)/target/build-product)
-NV_RS_PRIOR_DEFAULT_GOAL := $(.DEFAULT_GOAL)
 $(ROOT)/kernel-open/nvidia/libnv_rs_abi.rlib \
 $(ROOT)/kernel-open/nvidia/libnv_rs_core.rlib \
 $(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT) $(RUST_CALL_PADDING_RECEIPT) $(RUST_FLAGS_RECEIPT)
 $(ROOT)/kernel-open/nvidia/libnv_rs_kernel.kernel.a \
 $(ROOT)/kernel-open/nvidia/nv-rust.o_binary: .EXTRA_PREREQS := $(RUST_BINUTILS_RECEIPT)
-.DEFAULT_GOAL := $(NV_RS_PRIOR_DEFAULT_GOAL)
 endif
+.DEFAULT_GOAL := $(NV_RS_PRIOR_DEFAULT_GOAL)
