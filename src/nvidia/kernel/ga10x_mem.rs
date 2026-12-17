@@ -1000,6 +1000,29 @@ impl Ga10xMem {
         None
     }
 
+    /// After channel retirement, a new owner may immediately zero the same
+    /// pages via the CPU. A sysmembar alone does not evict GPU L2 lines.
+    /// Keep the bitmap reservations until GSP stop if eviction fails.
+    #[inline(never)]
+    pub fn retire_channel_pages(&mut self, ranges: &[(u64, u64)]) {
+        if self.zero_fb && ranges.iter().any(|&(pa, len)| pa != 0 && len != 0) {
+            self.drain_bar1_wc();
+            if self.flush_mode != fw::SysmembarFlush::XalUflush
+                || !evict_sysmem_l2(|reg| self.regs.rd(reg))
+            {
+                crate::ga10x_gsp::error(
+                    self.regs.0,
+                    b"ZERO_FB: L2 eviction failed, retaining channel pages until stop\0",
+                    0, 0, 0, 0,
+                );
+                return;
+            }
+        }
+        for &(pa, len) in ranges {
+            self.free(pa, len);
+        }
+    }
+
     /// Returns pages to the area; a range outside it or with free pages in it is refused (logged).
     #[inline(never)]
     pub fn free(&mut self, pa: u64, size: u64) {
@@ -2460,6 +2483,25 @@ impl crate::bar1_dynamic_hw::DynBar1Io for Ga10xMem {
     }
 }
 
+/// R580 kmemsysCacheOp_GH100 / kmemsysDoCacheOp_GH100, FB_CACHE_SYSTEM_MEMORY.
+/// Each read starts one operation. Wait for its ticket before the next
+/// read. The VF register pair is relative to FULL_PHYS_OFFSET (dev_vm.h).
+fn evict_sysmem_l2(mut read: impl FnMut(u32) -> u32) -> bool {
+    const FLUSH_DIRTY: u32 = 0x10_f810;
+    const INVALIDATE_SYSMEM: u32 = 0xb8_0000 + 0x0f10;
+    for reg in [fw::XAL_UFLUSH_FB_FLUSH, FLUSH_DIRTY, INVALIDATE_SYSMEM] {
+        if !fw::xal_fb_flush_wait(
+            read(reg),
+            || read(reg + 4),
+            crate::ga10x_gsp::now_ns,
+            || crate::ga10x_gsp::busy_us(1),
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2467,6 +2509,25 @@ mod tests {
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
+    }
+
+    #[test]
+    fn zero_fb_eviction_orders_tickets_and_stops_on_bus_loss() {
+        let expected = [
+            0x10f800, 0x10f804, 0x10f804, 0x10f810, 0x10f814, 0x10f814,
+            0xb80f10, 0xb80f14, 0xb80f14,
+        ];
+        for fail_at in 0..=expected.len() {
+            let mut i = 0;
+            let ok = evict_sysmem_l2(|reg| {
+                assert_eq!(reg, expected[i]);
+                let value = if i == fail_at { u32::MAX } else { [7, 0x8000_0007, 8][i % 3] };
+                i += 1;
+                value
+            });
+            assert_eq!(ok, fail_at == expected.len());
+            assert_eq!(i, (fail_at + 1).min(expected.len()));
+        }
     }
 
     #[test]
@@ -2498,6 +2559,13 @@ mod tests {
         assert_eq!(mem.rd32(buf), 0xdead_beef);
         assert_eq!(mem.try_rd32(buf + 0x1ffc), Ok(0xdead_beef));
         assert_eq!(mem.try_rd32(0), Err(EINVAL));
+        // No usable XAL transport: a retired channel cannot be recycled.
+        let used = mem.int_used;
+        mem.retire_channel_pages(&[(buf, 0x2000)]);
+        assert_eq!(mem.int_used, used);
+        let next = mem.alloc(0x1000, 0x1000).unwrap();
+        assert_ne!(next, buf);
+        mem.free(next, 0x1000);
         mem.free(buf, 0x2000);
 
         // Server-reserved VAS PDEs use GMMU_APERTURE_SYS_COH (4) and coherent-sysmem v3 PDEs.
