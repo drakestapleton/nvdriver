@@ -29,6 +29,8 @@ else
 NM ?= nm
 OBJCOPY ?= objcopy
 endif
+# Honor the active toolchain on PATH and retain the rustup fallback.
+CARGO ?= $(or $(shell command -v cargo),$(wildcard $(HOME)/.cargo/bin/cargo),cargo)
 # Resolve rustc via rustup (including ~/.cargo/bin when non-interactive PATH omits it),
 # falling back to ~/.cargo/bin/rustc or PATH rustc. Override with RUSTC=... as before.
 RUSTC ?= $(or $(shell cd $(call nv_rs_shell_quote,$(ROOT)) && PATH="$(HOME)/.cargo/bin:$$PATH" rustup which rustc 2>/dev/null),$(wildcard $(HOME)/.cargo/bin/rustc),$(shell command -v rustc))
@@ -186,7 +188,6 @@ RUST_KERNEL_FLAGS += --sysroot=$(NV_RS_ARM_SYSROOT)
 # Build in a private directory so stale archives cannot enter this sysroot.
 # Enough codegen units keep the weak C builtins in separable archive members
 # for prepare_kernel_archive.py. Never change rustup's installed libraries.
-CARGO ?= cargo
 NV_RS_ARM_SYSROOT_READY := $(NV_RS_ARM_SYSROOT)/.ready
 $(NV_RS_ARM_SYSROOT_READY): $(ROOT)/utils.mk $(ROOT)/rust-toolchain.toml $(ROOT)/Cargo.lock
 	@set -eu; cd "$(ROOT)"; mkdir -p "$(RUST_KERNEL_RLIB_DIR)"; \
