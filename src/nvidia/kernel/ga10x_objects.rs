@@ -977,6 +977,44 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
     matched.then_some(true)
 }
 
+/// Retries FB flush + TLB invalidation strictly for one non-zero `(root, space_id)` without
+/// widening to a global sweep on `root == 0` or `unretired_vas_oom`, so scrubber recovery can
+/// never drain unrelated clients' quarantined VA spaces.
+#[inline(never)]
+pub(crate) fn retry_unretired_vas_scoped(g: &mut Ga10xGpu, root: u64, space_id: u64) -> bool {
+    if root == 0 {
+        return false;
+    }
+    if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
+        return false;
+    }
+    let n = g.objs.unretired_vas.len();
+    let mut remaining = false;
+    let mut matched = false;
+    for i in 0..n {
+        let (r, sid) = g.objs.unretired_vas.as_slice()[i];
+        if r == 0 {
+            continue;
+        }
+        if r == root && (space_id == 0 || sid == space_id) {
+            matched = true;
+            g.objs.unretired_vas.as_mut_slice()[i] = (0, 0);
+            retire_vas(g, r, sid);
+        } else {
+            remaining = true;
+        }
+    }
+    if !matched && g.objs.unretired_vas_oom {
+        // Overflowed past `unretired_vas` capacity while `unretired_vas_oom` was set; the
+        // targeted FB flush + TLB invalidate for `root` just succeeded, so retire only `root`.
+        retire_vas(g, root, space_id);
+    }
+    if !remaining && !g.objs.unretired_vas_oom {
+        g.objs.unretired_vas.clear();
+    }
+    true
+}
+
 #[inline(never)]
 fn record_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
     if root == 0 {
