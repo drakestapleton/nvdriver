@@ -168,7 +168,13 @@ fn release_resources(g: &mut Ga10xGpu) -> bool {
         g.scrub.vas_root = root;
         g.scrub.vas_space_id = space_id;
     }
-    if !objs::release_kernel_vas(g, SCRUB_CLIENT, SCRUB_VAS) {
+    if let Err((root, space_id)) =
+        objs::release_kernel_vas_returning_quarantined(g, SCRUB_CLIENT, SCRUB_VAS)
+    {
+        if g.scrub.vas_root == 0 && root != 0 {
+            g.scrub.vas_root = root;
+            g.scrub.vas_space_id = space_id;
+        }
         g.scrub.vas_unretired = true;
         return false;
     }
@@ -1110,6 +1116,40 @@ mod tests {
                     "rearm must release retained scrubber ring even after recycled root quarantine"
                 );
                 unsafe { fixture_tlb_invalidate_stuck(false) };
+
+                // 6. Retained partial-init SCRUB_VAS (e.g. page-directory control timed out, so
+                // `retained == true` and live lookup returns None) with `g.scrub.vas_root == 0`:
+                // cleanup must capture its root directly from `release_kernel_vas_returning_quarantined`
+                // so the next scoped retry can invalidate and retire it once hardware recovers.
+                let scrub_root_retained = 0x5_0000_u64;
+                objs::seed_test_retained_vas(
+                    g,
+                    1,
+                    SCRUB_CLIENT,
+                    SCRUB_DEVICE,
+                    SCRUB_VAS,
+                    scrub_root_retained,
+                );
+                assert_eq!(objs::vas_root_and_space_id(g, SCRUB_CLIENT, SCRUB_VAS), None);
+                g.scrub.vas_root = 0;
+                g.scrub.vas_space_id = 0;
+                g.scrub.vas_unretired = false;
+                g.scrub.state = STATE_ACTIVE;
+                g.sys
+                    .alloc_dma_buf(&mut g.scrub.ring, 0x1000)
+                    .expect("alloc test scrub ring retained");
+
+                unsafe { fixture_tlb_invalidate_stuck(true) };
+                assert!(!retire(g));
+                assert!(g.scrub.vas_unretired);
+                assert_eq!(g.scrub.vas_root, scrub_root_retained);
+                assert!(g.scrub.ring.live);
+
+                unsafe { fixture_tlb_invalidate_stuck(false) };
+                assert!(retire(g));
+                assert!(!g.scrub.vas_unretired);
+                assert_eq!(g.scrub.vas_root, 0);
+                assert!(!g.scrub.ring.live);
 
                 assert!(g.sys.close());
                 objs::release_all(g);
