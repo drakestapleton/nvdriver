@@ -6848,7 +6848,7 @@ fn free_memory_users(
                 err(r),
                 0,
             );
-            if r != Ok(0) {
+            if !matches!(r, Ok(0 | ST_OBJECT_NOT_FOUND)) {
                 return Some(status(r));
             }
             drop_subtree(gpu_nice, Some(&mut *g), true, gpu, client, chan);
