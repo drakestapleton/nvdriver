@@ -1349,7 +1349,7 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     if ctx_map_root != 0 {
         unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
     }
-    if ctx_promoted {
+    if ctx_promoted || ctx.iter().any(|&a| a != 0) {
         for k in 0..3 {
             if ctx[k] != 0 && ctx_size[k] != 0 {
                 g.mem.free(ctx[k], ctx_size[k]);
@@ -2307,6 +2307,11 @@ pub(crate) fn gr_object_alloc(
         }
     }
     if !g.objs.tsg[t].ctx_promoted {
+        // If a prior PROMOTE_CTX timed out, its context pages are retained on this TSG until
+        // TSG/GPU teardown so GSP cannot touch recycled pages; do not allocate a duplicate set.
+        if g.objs.tsg[t].ctx.iter().any(|&a| a != 0) {
+            return Ok(ST_INVALID_STATE);
+        }
         let ctx = g.ctx_sizes();
         let mut pa = [0u64; 3];
         for k in 0..3 {
@@ -2424,8 +2429,13 @@ pub(crate) fn gr_object_alloc(
                 fw::wr8(p, o + 0x1f, u8::from(!mapped)).map_err(e)?; // bNonmapped
                 n += 1;
             }
-            g.fb_flush()?;
-            g.mem.tlb_invalidate(root)?;
+            if let Err(err) = g.fb_flush().and_then(|()| g.mem.tlb_invalidate(root)) {
+                unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
+                for k in 0..3 {
+                    g.mem.free(pa[k], ctx[k]);
+                }
+                return Err(err);
+            }
         } else {
             // Externally owned UVM VA space (CUDA): initialize per-TSG buffers as bNonmapped.
             for k in 0..3 {
@@ -2459,20 +2469,42 @@ pub(crate) fn gr_object_alloc(
         }
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
         let st = g.rm_control(client, subdevice, 0x2080_012b, p);
-        if st != Ok(0) {
-            ga10x_gsp::error(
-                g.pci,
-                b"gr_object_alloc: promote failed (class, n, vas, status)\0",
-                u64::from(class),
-                n as u64,
-                u64::from(ch_vas),
-                u64::from(st.unwrap_or(u32::MAX)),
-            );
-            unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
-            for k in 0..3 {
-                g.mem.free(pa[k], ctx[k]);
+        match st {
+            Ok(0) => {}
+            Ok(status) => {
+                ga10x_gsp::error(
+                    g.pci,
+                    b"gr_object_alloc: promote failed (class, n, vas, status)\0",
+                    u64::from(class),
+                    n as u64,
+                    u64::from(ch_vas),
+                    u64::from(status),
+                );
+                unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
+                for k in 0..3 {
+                    g.mem.free(pa[k], ctx[k]);
+                }
+                return Ok(status);
             }
-            return st;
+            Err(err) => {
+                // On RPC timeout or transport error, firmware may still process the queued
+                // PROMOTE_CTX and hold references to `pa[0..3]`. Retain them on the TSG so they
+                // are not recycled while live and are released only on TSG or GPU teardown.
+                ga10x_gsp::error(
+                    g.pci,
+                    b"gr_object_alloc: promote transport error (class, n, vas, errno)\0",
+                    u64::from(class),
+                    n as u64,
+                    u64::from(ch_vas),
+                    u64::from(u32::MAX),
+                );
+                g.objs.tsg[t].ctx = pa;
+                g.objs.tsg[t].ctx_size = ctx;
+                g.objs.tsg[t].ctx_map_root = mapped_root;
+                g.objs.tsg[t].ctx_map_va = mapped_va;
+                g.objs.tsg[t].ctx_map_len = mapped_len;
+                return Err(err);
+            }
         }
         g.gr_global_init = true;
         g.objs.tsg[t].ctx_promoted = true;

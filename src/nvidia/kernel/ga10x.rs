@@ -3613,9 +3613,21 @@ impl Ga10xGpu {
             self.gr_global_size[id] = sz;
             if sz != 0 {
                 if self.mem.zero_fb {
+                    let req_align = align.max(0x1000);
+                    let extra = req_align.saturating_sub(0x1000);
+                    let alloc_sz = sz.checked_add(extra).ok_or(ENOMEM)?;
                     self.sys
-                        .alloc_dma_buf(&mut self.gr_global_dma[slot_idx], sz)?;
-                    self.gr_global_pa[id] = self.gr_global_dma[slot_idx].addr();
+                        .alloc_dma_buf(&mut self.gr_global_dma[slot_idx], alloc_sz)?;
+                    let aligned_pa = fw::align_up(self.gr_global_dma[slot_idx].addr(), req_align);
+                    if aligned_pa.checked_add(sz).is_none_or(|end| {
+                        end > self.gr_global_dma[slot_idx]
+                            .addr()
+                            .saturating_add(fw::align_up(alloc_sz, 0x1000))
+                    }) {
+                        self.sys.free_dma_buf(&mut self.gr_global_dma[slot_idx]);
+                        return Err(ENOMEM);
+                    }
+                    self.gr_global_pa[id] = aligned_pa;
                 } else {
                     self.gr_global_pa[id] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;
                 }
