@@ -1344,21 +1344,42 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) -> bool {
 
 /// Releases all kernel-managed VA space entries (live or retained) tracked under
 /// `(client, handle)`, flushing FB and invalidating each root's TLB entries (or quarantining
+/// its root on invalidation failure). Returns `Ok(())` iff every released entry retired cleanly,
+/// or `Err((root, space_id))` with the first quarantined entry's identity so callers (including
+/// retained partial-init entries invisible to live lookups) can retry scoped retirement.
+#[inline(never)]
+pub(crate) fn release_kernel_vas_returning_quarantined(
+    g: &mut Ga10xGpu,
+    client: u32,
+    handle: u32,
+) -> Result<(), (u64, u64)> {
+    if handle == 0 {
+        return Ok(());
+    }
+    let mut quarantined: Option<(u64, u64)> = None;
+    let end = g.objs.vas_end;
+    for i in 0..end {
+        if g.objs.vas[i].client == client && g.objs.vas[i].handle == handle {
+            let root = g.objs.vas[i].root;
+            let space_id = g.objs.vas[i].space_id;
+            if !vas_release(g, i) && quarantined.is_none() {
+                quarantined = Some((root, space_id));
+            }
+        }
+    }
+    match quarantined {
+        None => Ok(()),
+        Some(id) => Err(id),
+    }
+}
+
+/// Releases all kernel-managed VA space entries (live or retained) tracked under
+/// `(client, handle)`, flushing FB and invalidating each root's TLB entries (or quarantining
 /// its root on invalidation failure). Returns `true` iff every released entry retired cleanly
 /// without entering quarantine.
 #[inline(never)]
 pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) -> bool {
-    if handle == 0 {
-        return true;
-    }
-    let mut all_retired = true;
-    let end = g.objs.vas_end;
-    for i in 0..end {
-        if g.objs.vas[i].client == client && g.objs.vas[i].handle == handle {
-            all_retired &= vas_release(g, i);
-        }
-    }
-    all_retired
+    release_kernel_vas_returning_quarantined(g, client, handle).is_ok()
 }
 
 /// Takes the kernel-managed VA space entries tracked under `(client, handle)` out of the object tables without returning
@@ -3694,6 +3715,27 @@ pub(crate) fn seed_test_vas(
         retained: false,
         root,
         space_id,
+    };
+    g.objs.note_vas_used(slot);
+}
+
+#[cfg(test)]
+pub(crate) fn seed_test_retained_vas(
+    g: &mut Ga10xGpu,
+    slot: usize,
+    client: u32,
+    parent: u32,
+    handle: u32,
+    root: u64,
+) {
+    g.objs.vas[slot] = Vas {
+        client,
+        parent,
+        handle,
+        gsp_handle: handle,
+        retained: true,
+        root,
+        space_id: 0,
     };
     g.objs.note_vas_used(slot);
 }
