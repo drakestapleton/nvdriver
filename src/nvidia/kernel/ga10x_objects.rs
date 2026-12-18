@@ -2633,25 +2633,48 @@ pub(crate) fn media_object_alloc(
             fw::wr8(p, 0x4e, 1).map_err(e)?;
             fw::wr8(p, 0x4f, 1).map_err(e)?;
         }
-        let st = g.rm_control(client, subdevice, 0x2080_012b, p);
-        if st != Ok(0) {
-            if vas_root != 0 {
-                let mut off = 0u64;
-                while off < sz {
-                    g.mem.unmap4k(vas_root, va + off);
-                    off += 0x1000;
-                }
-                let _ = g.mem.tlb_invalidate(vas_root);
+        match g.rm_control(client, subdevice, 0x2080_012b, p) {
+            Ok(0) => {
+                // Retained on the channel until `chan_release` (even if `rm_alloc` below fails)
+                // because GSP-RM now holds the promoted context reference for the channel's lifetime.
+                let ch = &mut g.objs.chan[c];
+                ch.flcn_ctx_pa = pa;
+                ch.flcn_ctx_va = va;
+                ch.flcn_ctx_size = sz;
             }
-            g.mem.free(pa, sz);
-            return st;
+            Ok(status) => {
+                // GSP-RM explicitly rejected the promotion; safe to unmap and free.
+                if vas_root != 0 {
+                    let mut off = 0u64;
+                    while off < sz {
+                        g.mem.unmap4k(vas_root, va + off);
+                        off += 0x1000;
+                    }
+                    let _ = g.mem.tlb_invalidate(vas_root);
+                }
+                g.mem.free(pa, sz);
+                return Ok(status);
+            }
+            Err(err) => {
+                // On RPC timeout or transport error, firmware may still process the queued
+                // PROMOTE_CTX and hold DMA references to `pa`. Retain the backing on the
+                // channel (matching the GR path) so it is not reused while live and is
+                // released only on channel/GPU teardown.
+                ga10x_gsp::error(
+                    g.pci,
+                    b"media_object_alloc: promote transport error (class, eng, vas, errno)\0",
+                    u64::from(class),
+                    u64::from(eng_type),
+                    u64::from(chan_vas),
+                    err as u64,
+                );
+                let ch = &mut g.objs.chan[c];
+                ch.flcn_ctx_pa = pa;
+                ch.flcn_ctx_va = va;
+                ch.flcn_ctx_size = sz;
+                return Err(err);
+            }
         }
-        // Retained on the channel until `chan_release` (even if `rm_alloc` below fails)
-        // because GSP-RM now holds the promoted context reference for the channel's lifetime.
-        let ch = &mut g.objs.chan[c];
-        ch.flcn_ctx_pa = pa;
-        ch.flcn_ctx_va = va;
-        ch.flcn_ctx_size = sz;
     }
     g.rm_alloc(client, parent, object, class, params)
 }
