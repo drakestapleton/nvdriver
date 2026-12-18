@@ -1730,24 +1730,7 @@ pub(crate) fn channel_alloc(
     process.pid = unsafe { nv_rs_os_tgid() };
     unsafe { nv_rs_current_comm(process.name.as_mut_ptr(), process.name.len()) };
     fw::wr32(p, l.process_id, process.pid).map_err(e)?;
-    let st = match g.rm_alloc(client, parent, object, class, p) {
-        Ok(st) => st,
-        Err(err) => {
-            g.mem.free(inst, 0x1000);
-            if own_mthd != 0 {
-                g.sys.free(own_mthd, u64::from(mthd_size));
-            }
-            return Err(err);
-        }
-    };
-    if st != 0 {
-        g.mem.free(inst, 0x1000);
-        if own_mthd != 0 {
-            g.sys.free(own_mthd, u64::from(mthd_size));
-        }
-        return Ok(st);
-    }
-    {
+    let record_channel = |g: &mut Ga10xGpu| {
         let h_ctxshare = fw::rd32(user, 0x18).unwrap_or(0);
         let share_vas = if h_ctxshare != 0 {
             g.objs
@@ -1811,9 +1794,36 @@ pub(crate) fn channel_alloc(
         c.host_retired = false;
         g.objs.chan_mem_add(client, userd_mem);
         g.objs.chan_mem_add(client, bound_err_mem);
+        g.objs.note_chan_used(slot);
+        g.objs.chid_set(chid as usize, true);
+    };
+    let st = match g.rm_alloc(client, parent, object, class, p) {
+        Ok(st) => st,
+        Err(err) => {
+            // If the RPC reply timed out or transport failed, firmware may still have created the
+            // channel and hold DMA references to `inst`, `own_mthd`, and `userd_mem` (host-backed
+            // on ZERO_FB). Only release them if GSP-RM confirms the channel does not exist;
+            // otherwise retain the channel record so `inst` is not reused and `userd_mem` free
+            // sees the active channel dependency.
+            if matches!(g.rm_free(client, parent, object), Ok(0 | ST_OBJECT_NOT_FOUND)) {
+                g.mem.free(inst, 0x1000);
+                if own_mthd != 0 {
+                    g.sys.free(own_mthd, u64::from(mthd_size));
+                }
+            } else {
+                record_channel(g);
+            }
+            return Err(err);
+        }
+    };
+    if st != 0 {
+        g.mem.free(inst, 0x1000);
+        if own_mthd != 0 {
+            g.sys.free(own_mthd, u64::from(mthd_size));
+        }
+        return Ok(st);
     }
-    g.objs.note_chan_used(slot);
-    g.objs.chid_set(chid as usize, true);
+    record_channel(g);
     // events GSP-RM sent before this allocation returned were of the ChID's earlier channel
     g.xid_channel_allocated(chid);
     if user.len() >= l.cid + 4 {
@@ -3424,6 +3434,87 @@ mod tests {
         });
         assert_eq!(st, Ok(ST_INSERT_DUPLICATE_NAME));
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn zero_fb_channel_alloc_rpc_err_retains_instance_and_userd_dependency() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+        }
+        let gpu_id = 0x0007_0009u32;
+        let client = 0xc1e0_0009u32;
+        let parent = 0xa06c_0009u32;
+        let handle = 0xc56f_0009u32;
+        let userd_mem = 0xdead_0009u32;
+
+        let dma_pci = unsafe { fixture_pci_create() };
+        assert!(!dma_pci.is_null());
+
+        let (alloc_res, inst_pa, next_alloc_pa, userd_dep, retry_st) =
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    g.sys.open(dma_pci).expect("open test syspool");
+                    let info = fw::StaticInfo {
+                        fb_length: 0,
+                        heap_base: 0,
+                        heap_limit: 0,
+                        ..Default::default()
+                    };
+                    g.mem
+                        .init_zero_fb(dma_pci, info, true, false, &mut g.sys)
+                        .expect("init zero_fb");
+                    // Seed a TSG so channel_alloc uses its method buffer and exercises `rm_alloc`.
+                    g.objs.tsg[0].client = client;
+                    g.objs.tsg[0].handle = parent;
+                    g.objs.tsg[0].mthd[0] = 0x20_0000;
+                    g.objs.tsg[0].mthd_size = 0x1000;
+                    g.objs.tsg[0].privileged = unsafe { nv_rs_os_capable_admin() };
+                    g.objs.note_tsg_used(0);
+
+                    let mut user = [0u8; 0x170];
+                    let l = channel_layout(g);
+                    fw::wr32(&mut user, l.h_userd_memory, userd_mem).unwrap();
+
+                    let alloc_res = channel_alloc(
+                        g, client, parent, handle, 0xc56f, &mut user, 0x30_0000, false, 0, 0, 0, 0,
+                        false, 0, 0, 0, 0,
+                    );
+                    let inst_pa = g
+                        .objs
+                        .chan(client, handle)
+                        .map_or(0, |i| g.objs.chan[i].inst);
+                    let next_alloc_pa = g.mem.alloc(0x1000, 0x1000).unwrap_or(0);
+                    let userd_dep = channel_using_memory(g, client, userd_mem);
+                    let retry_st = channel_alloc(
+                        g, client, parent, handle, 0xc56f, &mut user, 0x30_0000, false, 0, 0, 0, 0,
+                        false, 0, 0, 0, 0,
+                    );
+
+                    if next_alloc_pa != 0 {
+                        g.mem.free(next_alloc_pa, 0x1000);
+                    }
+                    release_all(g);
+                    g.mem.fini();
+                    g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
+                    assert!(g.sys.close());
+                    (alloc_res, inst_pa, next_alloc_pa, userd_dep, retry_st)
+                })
+            });
+        assert_eq!(unsafe { fixture_pci_close(dma_pci) }, 0);
+        assert!(alloc_res.is_err());
+        assert_ne!(inst_pa, 0, "instance page must remain tracked on RPC error");
+        assert_ne!(
+            next_alloc_pa, inst_pa,
+            "subsequent allocation must not reuse retained instance page"
+        );
+        assert_eq!(
+            userd_dep,
+            Some((handle, parent)),
+            "USERD memory dependency must be registered so free path stops channel first"
+        );
+        assert_eq!(retry_st, Ok(ST_INSERT_DUPLICATE_NAME));
     }
 
     #[test]
