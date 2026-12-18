@@ -2016,6 +2016,13 @@ impl Ga10xGpu {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_scrub_rc_for_test(&mut self) {
+        if !self.gsp.is_null() {
+            unsafe { (*self.gsp).scrub_rc = true };
+        }
+    }
+
     /// Drains unsolicited async events from GSP-RM's message queue into `posted_events`.
     pub(crate) fn drain_gsp_msgq(&mut self) -> usize {
         if self.gsp.is_null() {

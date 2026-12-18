@@ -541,8 +541,11 @@ fn ensure_init(g: &mut Ga10xGpu) {
 }
 
 /// Zeroes `[phys, phys + bytes)` of physical VRAM using the hardware CE scrubber when available,
-/// falling back to `Ga10xMem::zero` (BAR1 / PRAMIN) if the CE scrubber is unavailable or cleanly
-/// retired. Fails closed (`Err(ETIMEDOUT)`) if a timed-out CE submission cannot be retired.
+/// falling back to `Ga10xMem::zero` (BAR1 / PRAMIN) if the CE scrubber is unavailable or
+/// `SCRUB_CLIENT` is confirmed stopped. Fails closed (`Err(ETIMEDOUT)`) only if `SCRUB_CLIENT`
+/// remains live so an in-flight CE write could still target the range. Retained `SCRUB_VAS`
+/// resources are retried opportunistically without blocking CPU zeroing, while keeping old
+/// scrubber backing retained and CE `rearm` blocked until `SCRUB_VAS` retires.
 #[inline(never)]
 pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i32> {
     if bytes == 0 {
@@ -553,11 +556,17 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
     }
     if g.scrub.state != STATE_ACTIVE {
         // A timed-out physical write can still target a range returned by a
-        // later allocation. Retry retirement before exposing any new VRAM.
-        if (g.scrub.client_live || scrub_vas_unretired(g) || has_retained_resources(g))
-            && !retire(g)
-        {
-            return Err(ETIMEDOUT);
+        // later allocation while `SCRUB_CLIENT` is live. Once GSP-RM confirms
+        // `SCRUB_CLIENT` stopped, CPU zeroing is safe even if `SCRUB_VAS` TLB
+        // invalidation is still pending (old backing stays retained and `rearm`
+        // stays blocked until `SCRUB_VAS` retires).
+        if g.scrub.client_live {
+            let _ = retire(g);
+            if g.scrub.client_live {
+                return Err(ETIMEDOUT);
+            }
+        } else if (scrub_vas_unretired(g) || has_retained_resources(g)) && release_resources(g) {
+            g.scrub.retire_clean = true;
         }
         return g.mem.zero(phys, bytes);
     }
@@ -577,7 +586,8 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
             return g.mem.zero(cur, rem);
         }
         if let Err(e) = drain_for(g, 1) {
-            return if retire(g) {
+            let _ = retire(g);
+            return if !g.scrub.client_live {
                 g.mem.zero(cur, rem)
             } else {
                 Err(e)
@@ -592,7 +602,8 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
                 covered,
                 u64::from(seq),
             );
-            return if retire(g) {
+            let _ = retire(g);
+            return if !g.scrub.client_live {
                 g.mem.zero(cur, rem)
             } else {
                 Err(ETIMEDOUT)
@@ -1150,6 +1161,149 @@ mod tests {
                 assert!(!g.scrub.vas_unretired);
                 assert_eq!(g.scrub.vas_root, 0);
                 assert!(!g.scrub.ring.live);
+
+                assert!(g.sys.close());
+                objs::release_all(g);
+            });
+        });
+        assert_eq!(unsafe { fixture_pci_close(dma_pci) }, 0);
+    }
+
+    #[test]
+    fn checked_zero_vram_distinguishes_stopped_client_from_vas_retirement() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_gsp_regs(on: bool);
+            fn fixture_tlb_invalidate_stuck(stuck: bool);
+        }
+        struct RegsReset;
+        impl Drop for RegsReset {
+            fn drop(&mut self) {
+                unsafe { fixture_gsp_regs(false) };
+            }
+        }
+
+        let gpu = 0x7777_00f3u32;
+        let dma_pci = unsafe { fixture_pci_create() };
+        assert!(!dma_pci.is_null());
+        unsafe { fixture_gsp_regs(true) };
+        let _reset = RegsReset;
+
+        let mut free_fail = [0u8; 16];
+        fw::wr32(&mut free_fail, 12, 0x65).unwrap(); // NV_ERR_TIMEOUT
+        let free_ok = [0u8; 16]; // NV_OK
+        let replies: &[(u32, &[u8])] = &[
+            (fw::function::FREE, &free_fail),
+            (fw::function::FREE, &free_fail),
+            (fw::function::FREE, &free_ok),
+            (fw::function::FREE, &free_ok),
+        ];
+
+        crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = crate::ga10x::get(gpu).expect("test gpu");
+                g.sys.open(dma_pci).expect("open test syspool");
+
+                let scrub_root_1 = 0x6_0000_u64;
+                objs::seed_test_vas(
+                    g,
+                    1,
+                    SCRUB_CLIENT,
+                    SCRUB_DEVICE,
+                    SCRUB_VAS,
+                    scrub_root_1,
+                    0x6666,
+                );
+                g.scrub.vas_root = scrub_root_1;
+                g.scrub.vas_space_id = 0x6666;
+                g.scrub.vas_unretired = false;
+                g.scrub.client_live = true;
+                g.scrub.chan_live = false;
+                g.scrub.state = STATE_ACTIVE;
+                g.sys
+                    .alloc_dma_buf(&mut g.scrub.ring, 0x1000)
+                    .expect("alloc test scrub ring 1");
+
+                // 1. Active scrubber hits CE error and GSP-RM fails to free SCRUB_CLIENT:
+                // must fail closed without CPU fallback.
+                g.set_scrub_rc_for_test();
+                unsafe { fixture_tlb_invalidate_stuck(true) };
+                assert_eq!(zero_vram(g, 0x1000, 0x1000), Err(EIO));
+                assert_eq!(g.scrub.state, STATE_FAILED);
+                assert!(g.scrub.client_live);
+                assert!(g.scrub.ring.live);
+
+                // 2. Inactive scrubber with client still live and rm_free still failing:
+                // must fail closed with ETIMEDOUT.
+                assert_eq!(zero_vram(g, 0x1000, 0x1000), Err(ETIMEDOUT));
+                assert!(g.scrub.client_live);
+                assert!(g.scrub.ring.live);
+
+                // 3. GSP-RM now confirms SCRUB_CLIENT stopped, while SCRUB_VAS TLB invalidate
+                // is still stuck: CPU fallback MUST succeed, old backing stays retained, and
+                // CE rearm stays blocked.
+                assert_eq!(zero_vram(g, 0x1000, 0x1000), Ok(()));
+                assert!(!g.scrub.client_live);
+                assert!(g.scrub.vas_unretired);
+                assert!(
+                    g.scrub.ring.live,
+                    "old scrubber ring must stay retained while SCRUB_VAS is quarantined"
+                );
+                assert!(
+                    !rearm(g),
+                    "rearm must stay blocked while SCRUB_VAS is quarantined"
+                );
+
+                // 4. Subsequent inactive zero_vram while VAS is still quarantined still falls
+                // back to CPU zeroing without releasing the ring.
+                assert_eq!(zero_vram(g, 0x2000, 0x1000), Ok(()));
+                assert!(g.scrub.ring.live);
+                assert!(g.scrub.vas_unretired);
+
+                // 5. Once TLB invalidation recovers, the next zero_vram opportunistically frees
+                // the retained ring and clears vas_unretired while zeroing on CPU.
+                unsafe { fixture_tlb_invalidate_stuck(false) };
+                assert_eq!(zero_vram(g, 0x3000, 0x1000), Ok(()));
+                assert!(!g.scrub.vas_unretired);
+                assert!(!g.scrub.ring.live);
+                assert!(retired_clean(g));
+
+                // 6. Active scrubber hits CE error, GSP-RM confirms client stopped, and VAS
+                // invalidation fails on the same call: must immediately fall back to CPU zeroing
+                // while retaining old backing and blocking rearm.
+                let scrub_root_2 = 0x7_0000_u64;
+                objs::seed_test_vas(
+                    g,
+                    1,
+                    SCRUB_CLIENT,
+                    SCRUB_DEVICE,
+                    SCRUB_VAS,
+                    scrub_root_2,
+                    0x7777,
+                );
+                g.scrub.vas_root = scrub_root_2;
+                g.scrub.vas_space_id = 0x7777;
+                g.scrub.vas_unretired = false;
+                g.scrub.client_live = true;
+                g.scrub.chan_live = false;
+                g.scrub.state = STATE_ACTIVE;
+                g.sys
+                    .alloc_dma_buf(&mut g.scrub.ring, 0x1000)
+                    .expect("alloc test scrub ring 2");
+
+                unsafe { fixture_tlb_invalidate_stuck(true) };
+                assert_eq!(zero_vram(g, 0x4000, 0x1000), Ok(()));
+                assert_eq!(g.scrub.state, STATE_FAILED);
+                assert!(!g.scrub.client_live);
+                assert!(g.scrub.vas_unretired);
+                assert!(g.scrub.ring.live);
+                assert!(!rearm(g));
+
+                unsafe { fixture_tlb_invalidate_stuck(false) };
+                assert!(retire(g));
+                assert!(!g.scrub.ring.live);
+                g.clear_scrub_rc();
 
                 assert!(g.sys.close());
                 objs::release_all(g);
