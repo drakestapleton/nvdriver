@@ -403,7 +403,6 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_uid, void)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_current_nice, void)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_radix3_alloc, void *, const uint8_t *, size_t, u64 *, void **)
@@ -475,6 +474,17 @@ static u32 *gsp_reg(u64 offset)
     gsp_reg_offsets[gsp_reg_count] = offset;
     gsp_reg_values[gsp_reg_count] = 0;
     return &gsp_reg_values[gsp_reg_count++];
+}
+int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
+{
+    (void)offset;
+    (void)value;
+    (void)count;
+    if (pci || !gsp_regs_on) {
+        fputs("unexpected kernel call: nv_rs_ga10x_bar0_fill32\n", stderr);
+        abort();
+    }
+    return 0;
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
