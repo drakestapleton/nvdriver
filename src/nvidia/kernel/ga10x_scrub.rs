@@ -648,33 +648,43 @@ pub(crate) fn sample(g: &mut Ga10xGpu) -> Option<u32> {
 }
 
 /// Consumes a scrub-channel RC or a retire the RM node has not handled yet.
-/// `Some(true)`: the client is stopped. `Some(false)`: it may still be writing.
-/// `None`: nothing to retire. Clears `needs_release` when it returns `Some`.
+/// `Some(true)`: the client is stopped (`SCRUB_VAS` may still be quarantined, so
+/// `retired_clean` stays `false` and re-arming stays blocked until it retires).
+/// `Some(false)`: it may still be writing. `None`: nothing to retire. Clears
+/// `needs_release` when it returns `Some`.
 pub(crate) fn take_fault(g: &mut Ga10xGpu) -> Option<bool> {
     let _ = g.drain_gsp_msgq();
     if g.scrub_rc_pending() {
         g.clear_scrub_rc();
-        let clean = retire(g);
+        let _ = retire(g);
         g.scrub.needs_release = false;
-        return Some(clean);
+        return Some(!g.scrub.client_live);
     }
     if g.scrub.needs_release {
-        let clean = g.scrub.retire_clean;
+        let stopped = !g.scrub.client_live;
         g.scrub.needs_release = false;
-        return Some(clean);
+        return Some(stopped);
     }
-    // A failed rm_free left the client live. Try again. One timeout must not hold
-    // every alloc until reboot once the client can be stopped.
+    // A failed rm_free left the client live, or SCRUB_VAS invalidation is still
+    // quarantined. Retry so one timeout does not wedge allocations or retain
+    // backing until reboot once the client/VAS can retire.
     if unclean(g) {
-        let clean = retire(g);
+        let _ = retire(g);
         g.scrub.needs_release = false;
-        return Some(clean);
+        return Some(!g.scrub.client_live);
     }
     None
 }
 
 pub(crate) fn retired_clean(g: &Ga10xGpu) -> bool {
     g.scrub.retire_clean
+}
+
+/// Retire ran and GSP-RM has not yet confirmed `SCRUB_CLIENT` stopped (the CE
+/// may still be writing VRAM). Distinct from [`unclean`], which also includes a
+/// stopped client whose `SCRUB_VAS` TLB invalidation is still quarantined.
+pub(crate) fn client_may_write(g: &Ga10xGpu) -> bool {
+    g.scrub.state == STATE_FAILED && g.scrub.client_live
 }
 
 /// Retire ran and `SCRUB_CLIENT` is still live or `SCRUB_VAS` is still quarantined.
@@ -1021,19 +1031,44 @@ mod tests {
                 assert!(!retired_clean(g));
                 assert!(unclean(g));
                 assert!(
+                    !client_may_write(g),
+                    "stopped SCRUB_CLIENT with quarantined SCRUB_VAS must not report client_may_write"
+                );
+                assert_eq!(
+                    take_fault(g),
+                    Some(true),
+                    "take_fault (needs_release) must report client stopped even when SCRUB_VAS is quarantined"
+                );
+                assert_eq!(
+                    take_fault(g),
+                    Some(true),
+                    "take_fault (retry) must report client stopped even when SCRUB_VAS stays quarantined"
+                );
+                assert!(!retired_clean(g));
+                assert!(unclean(g));
+                assert!(
                     g.scrub.ring.live,
                     "scrubber ring must be retained while SCRUB_VAS TLB invalidate is stuck"
                 );
                 assert!(!rearm(g), "rearm must refuse while SCRUB_VAS is still quarantined");
 
-                // 4. Once TLB invalidate unstucks, retiring SCRUB_VAS releases the ring cleanly
-                // without draining unrelated clients' quarantined VAS or clearing
-                // `unretired_vas_oom`.
+                // Negative control: when SCRUB_CLIENT is still live, both `client_may_write`
+                // and `take_fault` report that the client may still write.
+                g.scrub.client_live = true;
+                assert!(client_may_write(g));
+                g.scrub.needs_release = true;
+                assert_eq!(take_fault(g), Some(false));
+                g.scrub.client_live = false;
+
+                // 4. Once TLB invalidate unstucks, retiring SCRUB_VAS via take_fault releases
+                // the ring cleanly without draining unrelated clients' quarantined VAS or
+                // clearing `unretired_vas_oom`.
                 objs::set_test_unretired_vas_oom(g, true);
                 unsafe { fixture_tlb_invalidate_stuck(false) };
-                assert!(retire(g));
+                assert_eq!(take_fault(g), Some(true));
                 assert!(retired_clean(g));
                 assert!(!unclean(g));
+                assert!(!client_may_write(g));
                 assert!(!g.scrub.ring.live);
                 // `unretired_vas_oom` must still be set until cleared below.
                 assert!(objs::is_vas_space_unretired(g, 0x9999_0000, 0x1));
