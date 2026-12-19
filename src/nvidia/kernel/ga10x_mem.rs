@@ -390,6 +390,17 @@ impl Ga10xMem {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_set_zero_fb_pool(&mut self, floor: u64, sys_buf: *mut u8, bytes: u64, map: *mut u64) {
+        self.zero_fb = !sys_buf.is_null();
+        self.int_floor = floor;
+        self.int_top = floor + bytes;
+        self.int_pages = (bytes >> 12) as usize;
+        self.sys_cpu = sys_buf;
+        self.sys_bytes = bytes;
+        self.map = map;
+    }
+
     pub fn fini(&mut self) {
         for entry in &mut self.pd0_cache {
             *entry = core::hint::black_box((0, 0, 0));
@@ -543,10 +554,11 @@ impl Ga10xMem {
     }
 
     /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
-    /// or orders CPU stores to the coherent `ZERO_FB` system-memory pool before MMIO flushes.
+    /// or orders coherent `ZERO_FB` system-memory pool stores globally (`dsb st` / `sfence`)
+    /// before subsequent MMIO flushes.
     pub fn drain_bar1_wc(&self) {
         if self.zero_fb {
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            unsafe { nv_rs_pci_context_wc_flush() };
             return;
         }
         if self.pt_wc {
