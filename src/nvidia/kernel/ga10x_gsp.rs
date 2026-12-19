@@ -563,11 +563,26 @@ impl DmaBuf {
     /// Allocates into `self` (no move of the descriptor: large moves lower to `memcpy`).
     #[inline(never)]
     pub fn alloc_into(&mut self, dma: &mut LinuxDma, bytes: u64) -> Result<(), i32> {
+        self.alloc_into_aligned(dma, bytes, GSP_PAGE)
+    }
+
+    #[inline(never)]
+    pub fn alloc_into_aligned(
+        &mut self, dma: &mut LinuxDma, bytes: u64, alignment: u64,
+    ) -> Result<(), i32> {
+        if alignment < GSP_PAGE || !alignment.is_power_of_two() {
+            return Err(EINVAL);
+        }
         let backing = dma
-            .allocate(fw::align_up(bytes, GSP_PAGE), GSP_PAGE)
+            .allocate(fw::align_up(bytes, GSP_PAGE), alignment)
             .map_err(|e| e.0)?;
         match dma.map(&backing) {
             Ok(mapping) => {
+                if mapping.address & (alignment - 1) != 0 {
+                    let _ = dma.unmap(&backing, &mapping);
+                    let _ = dma.release(&backing);
+                    return Err(EINVAL);
+                }
                 self.backing = backing;
                 self.mapping = mapping;
                 self.live = true;
