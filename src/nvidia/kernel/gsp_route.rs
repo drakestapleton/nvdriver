@@ -12103,6 +12103,10 @@ pub(crate) fn scrub_rearm(gpu: u32) -> bool {
     ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::rearm(g))
 }
 
+pub(crate) fn scrub_rearm_pending(gpu: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::vas_retire_pending(g))
+}
+
 /// Semaphore value after draining the GSP queue. `None` when the channel is not active,
 /// the read failed, or an RC is pending. `None` is not seq 0.
 pub(crate) fn scrub_sample(gpu: u32) -> Option<u32> {
