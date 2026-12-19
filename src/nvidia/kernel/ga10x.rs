@@ -6087,6 +6087,13 @@ pub(crate) fn quarantine_state(gpu_id: u32) -> u32 {
         .unwrap_or(PM_QUARANTINE_NONE)
 }
 
+pub(crate) fn any_quarantined_gpu(matches: impl Fn(u32) -> bool) -> bool {
+    SLOTS.iter().any(|s| {
+        let gpu = s.gpu_id.load(Ordering::Relaxed);
+        dma_quarantined(gpu) && matches(gpu)
+    })
+}
+
 /// Every GA10x GPU ends (module unload).
 pub(crate) fn end_all() {
     for s in SLOTS.iter() {

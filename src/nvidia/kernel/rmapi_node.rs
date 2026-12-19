@@ -6105,6 +6105,13 @@ fn rmapi_shutdown_invalidates_fast_nonstall_snapshot_without_republishing() {
     crate::gsp_route::sync_fast_nonstall_table(unsafe { &*raw });
     assert!(unsafe { nv_rs_test_fast_nonstall_is_ready() });
 
+    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    crate::gsp_bringup::mark_native_quarantine_for_test(91);
+    // SAFETY: raw was initialized above and the fixture owns it exclusively.
+    let blocked = unsafe { nv_rs_rmapi_close(raw, CLOSE_SHUTDOWN_OWNER) };
+    crate::gsp_bringup::reset_native_quarantine_for_test();
+    assert_eq!(blocked, EBUSY);
+    // SAFETY: the refused shutdown left the initialized node intact.
     let result = unsafe { nv_rs_rmapi_close(raw, CLOSE_SHUTDOWN_OWNER) };
     assert_eq!(result, 0);
     assert!(!unsafe { nv_rs_test_fast_nonstall_is_ready() });
@@ -6211,6 +6218,17 @@ fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
         0
     );
     assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), status::OK.0);
+
+    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    crate::gsp_bringup::mark_native_quarantine_for_test(GPU_ID + 1);
+    retain_quarantined_clients(node, OWNER);
+    assert!(node.client_owned_by(CLIENT, OWNER));
+    crate::gsp_bringup::mark_native_quarantine_for_test(GPU_ID);
+    retain_quarantined_clients(node, OWNER);
+    crate::gsp_bringup::reset_native_quarantine_for_test();
+    assert!(node.client_owned_by(CLIENT, RETAINED_GSP_CLOSE_OWNER));
+    assert!(node.server.set_client_owner(CLIENT, OWNER));
+    drop(_guard);
 
     crate::gsp_route::test_seed_client_root_and_action(GPU_ID, CLIENT, OWNER, DEV, 0, 1);
 
@@ -6399,15 +6417,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
             }
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
-        // Devices bound to the GPU go first; keep retained GSP close clients pinned while DMA is quarantined.
+        // Devices bound to the GPU go first; keep all GSP clients pinned while DMA is quarantined.
         #[cfg(not(nv_rs_edu_guest))]
         {
-            let dma_quarantined = crate::ga10x::dma_quarantined(gpu_id);
+            let dma_quarantined = crate::gsp_bringup::nv_rs_gpu_pm_quarantine_state(gpu_id)
+                != crate::gsp_bringup::PM_QUARANTINE_NONE;
             (&mut *node).detach_full_except(
                 &mut KernelOs,
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 gpu_id,
-                |_, owner| dma_quarantined && owner == Some(RETAINED_GSP_CLOSE_OWNER),
+                |_, _| dma_quarantined,
             );
         }
         // Retire internal modeset VRAM objects bound to this GPU instance (already revoked
@@ -8620,6 +8639,26 @@ pub unsafe extern "C" fn nv_rs_rmapi_drain_uvm_unpins() -> u32 {
     }
 }
 
+// Device removal may have erased the routing mirrors. Consult the node's
+// persistent client dependencies before ordinary file cleanup.
+#[cfg(not(nv_rs_edu_guest))]
+fn retain_quarantined_clients(node: &mut Node, owner: u64) {
+    loop {
+        let mut pending = None;
+        node.for_each_client_of_owner(owner, |client| {
+            if pending.is_none() && crate::gsp_bringup::any_gsp_dma_quarantine(|gpu| {
+                gpu == 0 || node.client_has_gpu_dependency(client, gpu)
+            }) {
+                pending = Some(client);
+            }
+        });
+        let Some(client) = pending else { break };
+        if !node.retain_client_owner(client, RETAINED_GSP_CLOSE_OWNER) {
+            break;
+        }
+    }
+}
+
 /// The file identified by `owner` was released: its clients are freed.
 ///
 /// # Safety
@@ -8641,6 +8680,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 crate::gsp_route::invalidate_fast_nonstall_table();
                 crate::ga10x::end_all();
                 crate::gsp_bringup::teardown_all_gsp_sessions();
+                if crate::gsp_bringup::any_gsp_dma_quarantine(|_| true) {
+                    return EBUSY;
+                }
                 let _ = (&mut *node).close_full(
                     &mut KernelOs,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -8671,6 +8713,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_bringup::remove_client_tracking(client);
             });
+            retain_quarantined_clients(&mut *node, owner);
             let freed = (&mut *node).close_full(
                 &mut KernelOs,
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
