@@ -54,6 +54,10 @@ const USERD_GPPUT_OFF: u64 = 0x8c;
 
 const INIT_TIMEOUT_US: u64 = 500_000;
 const SCRUB_TIMEOUT_US: u64 = 2_000_000;
+/// Minimum cooldown between `SCRUB_VAS` retirement retries once `SCRUB_CLIENT` is
+/// confirmed stopped, preventing ordinary allocator settlement from stalling other
+/// RMAPI clients under `nv_rs_rmapi_node_lock`.
+const VAS_RETRY_COOLDOWN_NS: u64 = 1_000_000_000;
 
 /// Off-stack pushbuffer scratch (all callers hold `nv_rs_rmapi_node_lock`).
 static mut SCRUB_PB_WORDS: [u32; MAX_PUSH_DWORDS] = [0; MAX_PUSH_DWORDS];
@@ -117,6 +121,9 @@ pub(crate) struct CeScrubber {
     /// Set only when `SCRUB_VAS`'s own `vas_release` failed TLB invalidation, decoupling
     /// scrubber retirement from unrelated clients' `unretired_vas_oom` fallback state.
     vas_unretired: bool,
+    /// Monotonic timestamp (`now_ns`) before which a stopped scrubber will not re-run
+    /// synchronous `SCRUB_VAS` TLB invalidation retries on ordinary settlement/zero paths.
+    vas_retry_after_ns: u64,
 }
 
 impl CeScrubber {
@@ -154,6 +161,7 @@ pub(crate) fn on_vas_retired(g: &mut Ga10xGpu, root: u64, space_id: u64) {
         g.scrub.vas_unretired = false;
         g.scrub.vas_root = 0;
         g.scrub.vas_space_id = 0;
+        g.scrub.vas_retry_after_ns = 0;
     }
 }
 
@@ -162,6 +170,9 @@ pub(crate) fn on_vas_retired(g: &mut Ga10xGpu, root: u64, space_id: u64) {
 /// invalidation failed and remains quarantined (ignoring unrelated clients' quarantined spaces).
 #[inline(never)]
 fn release_resources(g: &mut Ga10xGpu) -> bool {
+    if g.scrub.vas_unretired && ga10x_gsp::now_ns() < g.scrub.vas_retry_after_ns {
+        return false;
+    }
     if g.scrub.vas_root == 0
         && let Some((root, space_id)) = objs::vas_root_and_space_id(g, SCRUB_CLIENT, SCRUB_VAS)
     {
@@ -176,17 +187,20 @@ fn release_resources(g: &mut Ga10xGpu) -> bool {
             g.scrub.vas_space_id = space_id;
         }
         g.scrub.vas_unretired = true;
+        g.scrub.vas_retry_after_ns = ga10x_gsp::now_ns().saturating_add(VAS_RETRY_COOLDOWN_NS);
         return false;
     }
     if g.scrub.vas_unretired {
         if !objs::retry_unretired_vas_scoped(g, g.scrub.vas_root, g.scrub.vas_space_id)
             || g.scrub.vas_unretired
         {
+            g.scrub.vas_retry_after_ns = ga10x_gsp::now_ns().saturating_add(VAS_RETRY_COOLDOWN_NS);
             return false;
         }
     }
     g.scrub.vas_root = 0;
     g.scrub.vas_space_id = 0;
+    g.scrub.vas_retry_after_ns = 0;
     if g.scrub.inst_pa != 0 {
         g.mem.free(g.scrub.inst_pa, 0x1000);
         g.scrub.inst_pa = 0;
@@ -665,13 +679,22 @@ pub(crate) fn take_fault(g: &mut Ga10xGpu) -> Option<bool> {
         g.scrub.needs_release = false;
         return Some(stopped);
     }
-    // A failed rm_free left the client live, or SCRUB_VAS invalidation is still
-    // quarantined. Retry so one timeout does not wedge allocations or retain
-    // backing until reboot once the client/VAS can retire.
-    if unclean(g) {
+    // A failed rm_free left the client live: always re-check whether SCRUB_CLIENT has stopped.
+    // Once SCRUB_CLIENT is stopped and only SCRUB_VAS TLB invalidation remains quarantined,
+    // rate-limit retirement retries independently of ordinary allocator settlement so a stuck
+    // invalidate cannot stall other RMAPI clients on every allocation or free.
+    if client_may_write(g) {
         let _ = retire(g);
         g.scrub.needs_release = false;
         return Some(!g.scrub.client_live);
+    }
+    if g.scrub.state == STATE_FAILED
+        && scrub_vas_unretired(g)
+        && ga10x_gsp::now_ns() >= g.scrub.vas_retry_after_ns
+        && release_resources(g)
+    {
+        g.scrub.retire_clean = true;
+        return Some(true);
     }
     None
 }
@@ -911,6 +934,7 @@ pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
         || g.scrub.ring.live
         || scrub_vas_unretired(g)
     {
+        g.scrub.vas_retry_after_ns = 0;
         let _ = retire(g);
     }
     // RMAPI handoff only depends on whether GSP-RM confirmed `SCRUB_CLIENT` stopped so no CE
@@ -1041,8 +1065,8 @@ mod tests {
                 );
                 assert_eq!(
                     take_fault(g),
-                    Some(true),
-                    "take_fault (retry) must report client stopped even when SCRUB_VAS stays quarantined"
+                    None,
+                    "take_fault must defer quarantined SCRUB_VAS retries during cooldown once client stopped"
                 );
                 assert!(!retired_clean(g));
                 assert!(unclean(g));
@@ -1060,11 +1084,15 @@ mod tests {
                 assert_eq!(take_fault(g), Some(false));
                 g.scrub.client_live = false;
 
-                // 4. Once TLB invalidate unstucks, retiring SCRUB_VAS via take_fault releases
-                // the ring cleanly without draining unrelated clients' quarantined VAS or
-                // clearing `unretired_vas_oom`.
+                // 4. Even after TLB invalidate unstucks, cooldown suppresses immediate
+                // settlement retries; once cooldown expires, take_fault retires SCRUB_VAS
+                // cleanly without draining unrelated clients' quarantined VAS or clearing
+                // `unretired_vas_oom`.
                 objs::set_test_unretired_vas_oom(g, true);
                 unsafe { fixture_tlb_invalidate_stuck(false) };
+                assert_eq!(take_fault(g), None);
+                assert!(g.scrub.ring.live);
+                g.scrub.vas_retry_after_ns = 0;
                 assert_eq!(take_fault(g), Some(true));
                 assert!(retired_clean(g));
                 assert!(!unclean(g));
@@ -1111,6 +1139,7 @@ mod tests {
                 );
                 assert_eq!(g.scrub.vas_root, scrub_root_td);
                 unsafe { fixture_tlb_invalidate_stuck(false) };
+                g.scrub.vas_retry_after_ns = 0;
                 assert!(retire(g));
                 assert!(!g.scrub.ring.live);
 
@@ -1192,6 +1221,7 @@ mod tests {
                 assert!(g.scrub.ring.live);
 
                 unsafe { fixture_tlb_invalidate_stuck(false) };
+                g.scrub.vas_retry_after_ns = 0;
                 assert!(retire(g));
                 assert!(!g.scrub.vas_unretired);
                 assert_eq!(g.scrub.vas_root, 0);
@@ -1296,9 +1326,13 @@ mod tests {
                 assert!(g.scrub.ring.live);
                 assert!(g.scrub.vas_unretired);
 
-                // 5. Once TLB invalidation recovers, the next zero_vram opportunistically frees
-                // the retained ring and clears vas_unretired while zeroing on CPU.
+                // 5. Once TLB invalidation recovers and cooldown expires, zero_vram
+                // opportunistically frees the retained ring and clears vas_unretired
+                // while zeroing on CPU.
                 unsafe { fixture_tlb_invalidate_stuck(false) };
+                assert_eq!(zero_vram(g, 0x3000, 0x1000), Ok(()));
+                assert!(g.scrub.vas_unretired);
+                g.scrub.vas_retry_after_ns = 0;
                 assert_eq!(zero_vram(g, 0x3000, 0x1000), Ok(()));
                 assert!(!g.scrub.vas_unretired);
                 assert!(!g.scrub.ring.live);
@@ -1336,6 +1370,7 @@ mod tests {
                 assert!(!rearm(g));
 
                 unsafe { fixture_tlb_invalidate_stuck(false) };
+                g.scrub.vas_retry_after_ns = 0;
                 assert!(retire(g));
                 assert!(!g.scrub.ring.live);
                 g.clear_scrub_rc();
