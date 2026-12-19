@@ -581,6 +581,9 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
             }
         } else if (scrub_vas_unretired(g) || has_retained_resources(g)) && release_resources(g) {
             g.scrub.retire_clean = true;
+            // RMAPI may already have consumed the initial stop notification
+            // while VAS retirement was pending. Wake settlement once more.
+            g.scrub.needs_release = true;
         }
         return g.mem.zero(phys, bytes);
     }
@@ -1346,6 +1349,9 @@ mod tests {
                 // 5. Once TLB invalidation recovers and cooldown expires, zero_vram
                 // opportunistically frees the retained ring and clears vas_unretired
                 // while zeroing on CPU.
+                // Model consumed settlement without draining the preloaded FREE reply for case 6.
+                g.scrub.needs_release = false;
+                assert!(vas_retire_pending(g));
                 let base_ns = 20_000_000_000u64;
                 let clock = ga10x_gsp::TestClockGuard::set(base_ns);
                 g.scrub.vas_retry_after_ns = base_ns + VAS_RETRY_COOLDOWN_NS;
@@ -1359,6 +1365,7 @@ mod tests {
                 assert!(!g.scrub.vas_unretired);
                 assert!(!g.scrub.ring.live);
                 assert!(retired_clean(g));
+                assert!(g.scrub.needs_release);
 
                 // 6. Active scrubber hits CE error, GSP-RM confirms client stopped, and VAS
                 // invalidation fails on the same call: must immediately fall back to CPU zeroing
@@ -1421,12 +1428,11 @@ mod tests {
                 g.sys
                     .alloc_dma_buf(&mut g.scrub.ring, 0x1000)
                     .expect("alloc test scrub ring 7");
-                let base_ns = 30_000_000_000u64;
-                let clock = ga10x_gsp::TestClockGuard::set(base_ns);
                 unsafe { fixture_tlb_invalidate_stuck(true) };
                 assert!(!release_resources(g));
                 assert!(g.scrub.vas_unretired);
                 unsafe { fixture_tlb_invalidate_stuck(false) };
+                let clock = ga10x_gsp::TestClockGuard::set(g.scrub.vas_retry_after_ns - 1);
                 assert!(objs::retry_unretired_vas_scoped(g, global_root, 0x5555));
                 assert!(!g.scrub.vas_unretired);
                 assert!(g.scrub.ring.live);
