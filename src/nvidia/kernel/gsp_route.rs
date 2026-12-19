@@ -9218,15 +9218,8 @@ pub(crate) fn test_clear_fast_nonstall_state() {
 }
 
 /// A file was released: its clients go, in GSP-RM too.
-/// Calls `retain_client(client)` when GSP-RM did not confirm freeing `client` and any GPU slot
-/// still retains channel USERD/error-notifier client memory references for it, so the caller can
-/// keep host memory allocations pinned instead of freeing DMA-live pages on file close.
 #[inline(never)]
-pub(crate) fn close_retaining(
-    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
-    owner: u64,
-    mut retain_client: impl FnMut(u32),
-) {
+pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u64) {
     while let Some(c) = active_roots()
         .iter()
         .find(|e| e.used && e.owner == owner)
@@ -9254,11 +9247,6 @@ pub(crate) fn close_retaining(
             // owner-scoped cleanup can name this client again, and the scheduler records it may
             // have left behind would then occupy their slots for the life of the machine.
             let (authorized, nauth) = authorized_gpus(c, owner);
-            if authorized[..nauth].iter().any(|&gpu| {
-                crate::ga10x::get(gpu).is_some_and(|g| objs::has_retained_channel_memory(g, c))
-            }) {
-                retain_client(c);
-            }
             forget_client(c, owner);
             // The TSGs stay behind only when the firmware refused the free; a handle another
             // session reuses on another GPU keeps its records.
