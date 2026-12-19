@@ -2114,7 +2114,7 @@ impl Ga10xGpu {
         params: &mut [u8],
     ) -> Result<u32, (i32, bool)> {
         if object != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, client, object)
+            crate::ga10x_objects::reconcile_retained_handle(self, client, object)
                 .map_err(|e| (e, false))?;
         }
         let h = RM_ALLOC_HEADER_BYTES;
@@ -2262,6 +2262,16 @@ impl Ga10xGpu {
         self.mem.fb_flush()
     }
 
+    // An unconfirmed registration keeps the range reserved until the pool is
+    // destroyed. Only confirmed success permits host display operations.
+    pub(crate) fn settle_display_instmem(&mut self, pa: u64, reply: Result<u32, (i32, bool)>) {
+        if reply == Ok(0) {
+            self.disp_instmem_pa = pa;
+        } else if !is_ga10x_ambiguous_staged(reply) {
+            self.mem.free(pa, 0x1_0000);
+        }
+    }
+
     pub fn rm_control(
         &mut self,
         client: u32,
@@ -2316,7 +2326,7 @@ impl Ga10xGpu {
         phys_addr: u64,
     ) -> Result<u32, i32> {
         if hdr.memory != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, hdr.client, hdr.memory)?;
+            crate::ga10x_objects::reconcile_retained_handle(self, hdr.client, hdr.memory)?;
         }
         let hdr_bytes = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader::wire_header_bytes();
         let len = hdr_bytes + 8;
@@ -2358,7 +2368,7 @@ impl Ga10xGpu {
         flags: u32,
     ) -> Result<u32, i32> {
         if dst_object != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, dst_client, dst_object)?;
+            crate::ga10x_objects::reconcile_retained_handle(self, dst_client, dst_object)?;
         }
         let b = self.scratch(DUP_OBJECT_PAYLOAD_BYTES)?;
         for (o, v) in [
@@ -4004,20 +4014,7 @@ impl Ga10xGpu {
                     note_rc,
                     0,
                 );
-                match rc {
-                    Ok(0) => {
-                        self.disp_instmem_pa = pa;
-                    }
-                    Ok(_) | Err((_, false)) => {
-                        // Confirmed rejection by GSP-RM or transport error before publication.
-                        self.mem.free(pa, 0x1_0000);
-                    }
-                    Err((_, true)) => {
-                        // Published to GSP-RM with unconfirmed outcome: keep backing allocated
-                        // (without exposing `disp_instmem_pa`) until teardown when firmware can no
-                        // longer access the region.
-                    }
-                }
+                self.settle_display_instmem(pa, rc);
             }
         }
         if self.gmc() {
