@@ -560,6 +560,10 @@ pub(crate) struct DmaBuf {
 }
 
 impl DmaBuf {
+    pub fn valid_dma_alignment(bytes: u64) -> bool {
+        bytes >= GSP_PAGE && bytes.is_power_of_two()
+    }
+
     /// Allocates into `self` (no move of the descriptor: large moves lower to `memcpy`).
     #[inline(never)]
     pub fn alloc_into(&mut self, dma: &mut LinuxDma, bytes: u64) -> Result<(), i32> {
@@ -570,7 +574,7 @@ impl DmaBuf {
     pub fn alloc_into_aligned(
         &mut self, dma: &mut LinuxDma, bytes: u64, alignment: u64,
     ) -> Result<(), i32> {
-        if alignment < GSP_PAGE || !alignment.is_power_of_two() {
+        if !Self::valid_dma_alignment(alignment) {
             return Err(EINVAL);
         }
         let backing = dma

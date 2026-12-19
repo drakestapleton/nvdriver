@@ -2542,7 +2542,7 @@ mod tests {
         let pci = unsafe { fixture_pci_create() };
         assert!(!pci.is_null());
         let mut sys = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
-        sys.open(pci).expect("open test syspool");
+        sys.open(pci, 0x10000).expect("open test syspool");
 
         let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
         let info = fw::StaticInfo {
@@ -2551,14 +2551,20 @@ mod tests {
             heap_limit: 0,
             ..Default::default()
         };
-        // A one-page GR buffer can still require 64 KiB alignment.
-        sys.alloc_dma_buf_aligned(&mut mem.sys_pool, 0x1000, 0x10000).unwrap();
-        assert_eq!(mem.sys_pool.backing.alignment, 0x10000);
-        assert_eq!(mem.sys_pool.addr() & 0xffff, 0);
-        sys.free_dma_buf(&mut mem.sys_pool);
+        // A 4 KiB GR request on a 64 KiB host must satisfy both alignments.
+        for align in [0, 0x800, 0x3000] {
+            assert_eq!(sys.alloc_dma_buf_aligned(&mut mem.sys_pool, 0x1000, align), Err(EINVAL));
+        }
+        for align in [0x1000, 0x10000] {
+            sys.alloc_dma_buf_aligned(&mut mem.sys_pool, 0x1000, align).unwrap();
+            assert_eq!(mem.sys_pool.backing.alignment, 0x10000);
+            assert_eq!(mem.sys_pool.addr() & 0xffff, 0);
+            sys.free_dma_buf(&mut mem.sys_pool);
+        }
         mem.init_zero_fb_sized(pci, info, true, false, &mut sys, 1 << 20)
             .expect("init_zero_fb");
         assert!(mem.zero_fb);
+        assert_eq!(mem.sys_pool.backing.alignment, 0x10000);
         assert_eq!(mem.bar1_mapped, 0);
         assert_eq!(mem.bar1_doorbell, 0);
         assert!(mem.client_base > mem.client_last);

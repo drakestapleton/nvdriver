@@ -500,6 +500,7 @@ const POOL_PAGES: usize = (POOL_CHUNK >> 12) as usize;
 pub(crate) struct SysPool {
     pci: *mut c_void,
     dma: LinuxDma,
+    host_page_size: u64,
     open: bool,
     chunks: [DmaBuf; POOL_CHUNKS],
     map: [[u64; POOL_PAGES / 64]; POOL_CHUNKS],
@@ -509,7 +510,11 @@ static ZERO_PAGE: [u8; 4096] = [0; 4096];
 
 impl SysPool {
     #[inline(never)]
-    pub fn open(&mut self, pci: *mut c_void) -> Result<(), i32> {
+    pub fn open(&mut self, pci: *mut c_void, host_page_size: u64) -> Result<(), i32> {
+        if !DmaBuf::valid_dma_alignment(host_page_size) {
+            return Err(EINVAL);
+        }
+        self.host_page_size = host_page_size;
         self.pci = pci;
         let dma = match unsafe { LinuxDma::from_owned_pci(pci, 47) } {
             Ok(d) => Ok(d),
@@ -581,7 +586,7 @@ impl SysPool {
         let n = (fw::align_up(bytes, 0x1000) >> 12) as usize;
         for c in 0..POOL_CHUNKS {
             if !self.chunks[c].live {
-                self.chunks[c].alloc_into(&mut self.dma, POOL_CHUNK)?;
+                self.chunks[c].alloc_into_aligned(&mut self.dma, POOL_CHUNK, self.host_page_size)?;
             }
             let mut i = 0usize;
             while i + n <= POOL_PAGES {
@@ -636,7 +641,11 @@ impl SysPool {
             return Err(EINVAL);
         }
         let aligned = fw::align_up(bytes, 0x1000);
-        buf.alloc_into_aligned(&mut self.dma, aligned, alignment)?;
+        // Reject malformed firmware requests before applying Linux's minimum.
+        if !DmaBuf::valid_dma_alignment(alignment) {
+            return Err(EINVAL);
+        }
+        buf.alloc_into_aligned(&mut self.dma, aligned, alignment.max(self.host_page_size))?;
         let mut off = 0u64;
         while off < aligned {
             if let Err(e) = buf.write(&mut self.dma, off, &ZERO_PAGE) {
@@ -1292,20 +1301,15 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
     }
-    if c.flcn_ctx_pa != 0 && c.flcn_ctx_size != 0 {
-        if c.flcn_ctx_va != 0 {
-            if let Some(root) = vas_root(g, c.client, c.vas) {
-                let mut off = 0u64;
-                while off < c.flcn_ctx_size {
-                    g.mem.unmap4k(root, c.flcn_ctx_va + off);
-                    off += 0x1000;
-                }
-                let _ = g.mem.tlb_invalidate(root);
-            }
+    let mut falcon = (c.flcn_ctx_pa, c.flcn_ctx_size);
+    if c.flcn_ctx_va != 0 {
+        let root = vas_root(g, c.client, c.vas).unwrap_or(0);
+        if !unmap_ctx_bufs(g, root, &[c.flcn_ctx_va], &[falcon.1], root) {
+            // Keep the bitmap reservation until stop if translation retirement failed.
+            falcon = (0, 0);
         }
     }
-    // Keep the Falcon context and instance reserved together until eviction succeeds.
-    let pages = [(c.inst, 0x1000), (c.flcn_ctx_pa, c.flcn_ctx_size)];
+    let pages = [(c.inst, 0x1000), falcon];
     let old_client = c.client;
     let old_userd_mem = c.userd_mem;
     let old_err_mem = c.err_mem;
@@ -1345,16 +1349,16 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     g.mem.retire_channel_pages(&pages);
 }
 #[inline(never)]
-fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) {
-    if root == 0 {
-        return;
-    }
+fn unmap_ctx_bufs(
+    g: &mut Ga10xGpu, root: u64, vas: &[u64], lens: &[u64], invalidate_pdb: u64,
+) -> bool {
     let mut any = false;
-    for k in 0..3 {
-        let va = vas[k];
-        let len = lens[k];
+    for (&va, &len) in vas.iter().zip(lens) {
         if va == 0 || len == 0 {
             continue;
+        }
+        if root == 0 {
+            return false;
         }
         any = true;
         let mut off = 0u64;
@@ -1363,8 +1367,31 @@ fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) 
             off += 0x1000;
         }
     }
-    if any {
-        let _ = g.mem.tlb_invalidate(0);
+    !any || g.mem.tlb_invalidate(invalidate_pdb).is_ok()
+}
+
+// Only unpublished backing can bypass eviction. Failed invalidations leave
+// the allocation reserved until pool teardown, even on a definite rejection.
+#[inline(never)]
+fn release_ctx_pages(
+    g: &mut Ga10xGpu, pages: &[(u64, u64)], published: bool,
+) {
+    if published {
+        g.mem.retire_channel_pages(pages);
+    } else {
+        for &(pa, size) in pages {
+            g.mem.free(pa, size);
+        }
+    }
+}
+
+#[inline(never)]
+fn release_gr_backing(
+    g: &mut Ga10xGpu, pa: &[u64; 3], sizes: &[u64; 3], root: u64,
+    va: &[u64; 3], len: &[u64; 3], published: bool,
+) {
+    if unmap_ctx_bufs(g, root, va, len, 0) {
+        release_ctx_pages(g, &[(pa[0], sizes[0]), (pa[1], sizes[1]), (pa[2], sizes[2])], published);
     }
 }
 
@@ -1372,7 +1399,6 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     let mthd_size = u64::from(g.objs.tsg[i].mthd_size);
     let m0 = g.objs.tsg[i].mthd[0];
     let m1 = g.objs.tsg[i].mthd[1];
-    let ctx_promoted = g.objs.tsg[i].ctx_promoted;
     let ctx = g.objs.tsg[i].ctx;
     let ctx_size = g.objs.tsg[i].ctx_size;
     let ctx_map_root = g.objs.tsg[i].ctx_map_root;
@@ -1380,14 +1406,7 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     let ctx_map_len = g.objs.tsg[i].ctx_map_len;
     g.sys.free(m0, mthd_size);
     g.sys.free(m1, mthd_size);
-    if ctx_map_root != 0 {
-        unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
-    }
-    if ctx_promoted || ctx[0] != 0 || ctx[1] != 0 || ctx[2] != 0 {
-        g.mem.retire_channel_pages(&[
-            (ctx[0], ctx_size[0]), (ctx[1], ctx_size[1]), (ctx[2], ctx_size[2]),
-        ]);
-    }
+    release_gr_backing(g, &ctx, &ctx_size, ctx_map_root, &ctx_map_va, &ctx_map_len, true);
     let t = &mut g.objs.tsg[i];
     t.handle = 0;
     t.client = 0;
@@ -2434,10 +2453,7 @@ pub(crate) fn gr_object_alloc(
                             mapped_va[id as usize] = va;
                             mapped_len[id as usize] = buf_sz;
                         }
-                        unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
-                        for k in 0..3 {
-                            g.mem.free(pa[k], ctx[k]);
-                        }
+                        release_gr_backing(g, &pa, &ctx, mapped_root, &mapped_va, &mapped_len, false);
                         return Err(err);
                     }
                     if id < 3 {
@@ -2500,10 +2516,10 @@ pub(crate) fn gr_object_alloc(
         if promotion_may_own_backing(reply) {
             g.objs.tsg[t].retain_gr_backing(pa, ctx, mapped_root, mapped_va, mapped_len);
         } else {
-            unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
-            for k in 0..3 {
-                g.mem.free(pa[k], ctx[k]);
-            }
+            release_gr_backing(
+                g, &pa, &ctx, mapped_root, &mapped_va, &mapped_len,
+                !matches!(reply, Err((_, false))),
+            );
         }
         if reply != Ok(0) {
             ga10x_gsp::error(
@@ -2612,12 +2628,9 @@ pub(crate) fn media_object_alloc(
                 let mut off = 0u64;
                 while off < sz {
                     if let Err(err) = g.mem.map4k(vas_root, va + off, pa + off, g.mem.zero_fb) {
-                        let mut u = 0u64;
-                        while u < off {
-                            g.mem.unmap4k(vas_root, va + u);
-                            u += 0x1000;
+                        if unmap_ctx_bufs(g, vas_root, &[va], &[off], vas_root) {
+                            g.mem.free(pa, sz);
                         }
-                        g.mem.free(pa, sz);
                         return Err(err);
                     }
                     off += 0x1000;
@@ -2626,20 +2639,12 @@ pub(crate) fn media_object_alloc(
             }
             (pa, va, sz)
         };
-        let discard_fresh = |g: &mut Ga10xGpu| {
-            if !retrying_retained {
-                if va != 0 && vas_root != 0 {
-                    let mut off = 0u64;
-                    while off < sz {
-                        g.mem.unmap4k(vas_root, va + off);
-                        off += 0x1000;
-                    }
-                    let _ = g.mem.tlb_invalidate(vas_root);
-                }
-                g.mem.free(pa, sz);
+        let discard_fresh = |g: &mut Ga10xGpu, published| {
+            if !retrying_retained && unmap_ctx_bufs(g, vas_root, &[va], &[sz], vas_root) {
+                release_ctx_pages(g, &[(pa, sz)], published);
             }
         };
-        let mut pb = crate::ga10x_mem::params(0x230).inspect_err(|_| discard_fresh(g))?;
+        let mut pb = crate::ga10x_mem::params(0x230).inspect_err(|_| discard_fresh(g, false))?;
         let p = &mut pb.get()[..0x230];
         let e = |_| EINVAL;
         fw::wr32(p, 0x00, eng_type).map_err(e)?;
@@ -2668,7 +2673,7 @@ pub(crate) fn media_object_alloc(
             ch.flcn_ctx_size = sz;
             ch.flcn_ctx_promoted = reply == Ok(0);
         } else {
-            discard_fresh(g);
+            discard_fresh(g, !matches!(reply, Err((_, false))));
         }
         if reply != Ok(0) {
             return reply.map_err(|(err, _)| err);
@@ -2772,6 +2777,20 @@ pub(crate) fn retire_channels_host(g: &mut Ga10xGpu, client: u32, object: Option
             c.host_retired = true;
         }
     }
+}
+
+/// Whether any channel slot of `client` (including `host_retired` entries retained after an
+/// unconfirmed GSP-RM free) still references a client USERD or error-notifier memory handle.
+pub(crate) fn has_retained_channel_memory(g: &Ga10xGpu, client: u32) -> bool {
+    g.objs.active_channels()
+        .iter()
+        .any(|c| c.handle != 0 && c.client == client && (c.userd_mem != 0 || c.err_mem != 0))
+}
+
+#[cfg(test)]
+pub(crate) fn test_seed_channel_userd(g: &mut Ga10xGpu, client: u32, handle: u32, userd_mem: u32) {
+    g.objs.test_seed_chan(0, client, 0, handle, 0);
+    g.objs.chan[0].userd_mem = userd_mem;
 }
 
 pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
@@ -3296,6 +3315,14 @@ pub(crate) fn time_correlation(g: &mut Ga10xGpu, p: &mut [u8]) -> Option<u32> {
 /// An object of the GPU went away in GSP-RM: its kernel-side state and memory go.
 #[inline(never)]
 pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
+    // Pending allocations have no mirror for the subtree walk to visit. Only
+    // confirmed firmware removal reaches obj_free, so their ChIDs are now safe.
+    for i in 0..g.objs.chan_end {
+        let ch = &g.objs.chan[i];
+        if ch.alloc_pending && ch.client == client && ch.parent == object {
+            chan_release(g, i);
+        }
+    }
     if let Some(c) = g.objs.channel_slot(client, object) {
         let internal_tsg_slot = g.objs.chan[c].internal_tsg_slot;
         chan_release(g, c);
@@ -3416,7 +3443,7 @@ mod tests {
                 // SAFETY: the fixture owns this mock PCI handle until close below.
                 let pci = unsafe { fixture_pci_create() };
                 assert!(!pci.is_null());
-                g.sys.open(pci).unwrap();
+                g.sys.open(pci, 0x1000).unwrap();
                 g.mem.init_zero_fb(pci, fw::StaticInfo::default(), true, false, &mut g.sys).unwrap();
                 test(g);
                 g.mem.fini();
@@ -3484,6 +3511,26 @@ mod tests {
             assert_eq!(release_pending_channel(g, 1, chan), None);
             assert_eq!(channel_using_memory(g, 1, 4), None);
             assert_eq!(channel_using_memory(g, 1, 5), None);
+            assert_eq!(g.objs.chan_mem_count, 0);
+        });
+    }
+
+    #[test]
+    fn confirmed_parent_free_releases_unmirrored_channel() {
+        with_zero_fb_replies(&[
+            (fw::function::GSP_RM_ALLOC, &[]),
+            (fw::function::FREE, &[]),
+        ], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            let first = g.objs.free_chid(CHID_MIN);
+            assert!(allocate_test_channel(g).is_err());
+            retire_channels_host(g, 1, Some(3));
+            obj_free(g, 2, 3);
+            assert_ne!(g.objs.free_chid(CHID_MIN), first);
+            assert!(has_retained_channel_memory(g, 1));
+            obj_free(g, 1, 3);
+            assert_eq!(g.objs.free_chid(CHID_MIN), first);
+            assert!(!has_retained_channel_memory(g, 1));
             assert_eq!(g.objs.chan_mem_count, 0);
         });
     }
@@ -3561,6 +3608,32 @@ mod tests {
         });
     }
 
+    fn seed_falcon(g: &mut Ga10xGpu) {
+        g.objs.chan[0].engine = 0x1b;
+        g.objs.flcn_loaded = true;
+        g.objs.flcn_count = 1;
+        g.objs.flcn_desc[0] = media_eng_desc(0x1b).unwrap();
+        g.objs.flcn_ctx_size[0] = 0x1000;
+    }
+
+    #[test]
+    fn zero_fb_promotion_rejection_requires_eviction() {
+        let mut rejected = [0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut rejected, 12, ST_INVALID_STATE).unwrap();
+        with_zero_fb_replies(&[(fw::function::GSP_RM_CONTROL, &rejected[..]); 2], |g| {
+            seed_gr_channel(g);
+            let before = g.mem.int_used;
+            assert_eq!(gr_object_alloc(g, 1, 7, 2, 6, 0xc597, &mut []), Ok(ST_INVALID_STATE));
+            assert!(g.mem.int_used > before);
+            assert_eq!(g.objs.tsg[0].ctx, [0; 3]);
+            seed_falcon(g);
+            let before = g.mem.int_used;
+            assert_eq!(media_object_alloc(g, 1, 7, 2, 6, 0xc5b7, &mut []), Ok(ST_INVALID_STATE));
+            assert_eq!(g.mem.int_used, before + 0x1000);
+            assert_eq!(g.objs.chan[0].flcn_ctx_pa, 0);
+        });
+    }
+
     #[test]
     fn zero_fb_promotion_timeout_retains_gr_and_falcon_backing() {
         let mut timeout = [0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
@@ -3572,11 +3645,7 @@ mod tests {
             assert_ne!(g.objs.tsg[0].ctx[0], 0);
             assert!(!g.objs.tsg[0].ctx_promoted);
             assert_eq!(gr_object_alloc(g, 1, 7, 2, 6, 0xc597, &mut []), Err(EBUSY));
-            g.objs.chan[0].engine = 0x1b;
-            g.objs.flcn_loaded = true;
-            g.objs.flcn_count = 1;
-            g.objs.flcn_desc[0] = media_eng_desc(0x1b).unwrap();
-            g.objs.flcn_ctx_size[0] = 0x1000;
+            seed_falcon(g);
             assert_eq!(media_object_alloc(g, 1, 7, 2, 6, 0xc5b7, &mut []), Ok(status));
             assert_ne!(g.objs.chan[0].flcn_ctx_pa, 0);
             assert!(!g.objs.chan[0].flcn_ctx_promoted);

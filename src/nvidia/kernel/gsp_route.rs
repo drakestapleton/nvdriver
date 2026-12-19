@@ -7014,9 +7014,9 @@ pub(crate) fn free_channel_groups_of_gpu(node: &mut Node, engine: &mut dyn Engin
     }
 }
 
-/// The DMA adapter takes a Linux page index. USERD offsets are in bytes.
-fn userd_host_page(offset: u64, page_size: u64) -> Option<(u64, u64)> {
-    if page_size < 4096 || !page_size.is_power_of_two() {
+/// The DMA adapter takes a Linux page index. USERD and notifier offsets are in bytes.
+fn channel_host_page(offset: u64, page_size: u64) -> Option<(u64, u64)> {
+    if !crate::ga10x_gsp::DmaBuf::valid_dma_alignment(page_size) {
         return None;
     }
     Some((offset >> page_size.trailing_zeros(), offset & (page_size - 1)))
@@ -7087,7 +7087,7 @@ fn channel(
                     .is_some_and(|end| end <= mem_size)
                 && ((userd_off & 0xfff) + 0x200) <= 0x1000 =>
         {
-            let Some((index, within)) = userd_host_page(userd_off, g.host_page_size) else {
+            let Some((index, within)) = channel_host_page(userd_off, g.host_page_size) else {
                 return Ok(ST_INVALID_STATE);
             };
             let mut dma_pa = 0u64;
@@ -7167,8 +7167,9 @@ fn channel(
                     nv_rs_core::rmapi::memory::Backing::System { pages, .. }
                         if ctx_off < m.size =>
                     {
-                        let page_idx = ctx_off >> 12;
-                        let page_off = ctx_off & 0xfff;
+                        let Some((page_idx, page_off)) = channel_host_page(ctx_off, g.host_page_size) else {
+                            return Ok(ST_INVALID_STATE);
+                        };
                         let avail = m.size - ctx_off;
                         if unsafe {
                             nv_rs_rmapi_os_page_dma(g.gpu_id, pages, page_idx, &mut err_pa)
@@ -13187,13 +13188,13 @@ mod tests {
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
 
     #[test]
-    fn zero_fb_userd_uses_native_dma_pages() {
-        assert_eq!(userd_host_page(0x1000, 0x1000), Some((1, 0)));
-        assert_eq!(userd_host_page(0x1000, 0x10000), Some((0, 0x1000)));
-        assert_eq!(userd_host_page(0x11e00, 0x4000), Some((4, 0x1e00)));
-        assert_eq!(userd_host_page(0x11e00, 0x10000), Some((1, 0x1e00)));
-        assert_eq!(userd_host_page(0, 0), None);
-        assert_eq!(userd_host_page(0, 0x1800), None);
+    fn channel_userd_and_notifier_use_native_dma_pages() {
+        assert_eq!(channel_host_page(0x1000, 0x1000), Some((1, 0)));
+        assert_eq!(channel_host_page(0x1000, 0x10000), Some((0, 0x1000)));
+        assert_eq!(channel_host_page(0x11e00, 0x4000), Some((4, 0x1e00)));
+        assert_eq!(channel_host_page(0x11e00, 0x10000), Some((1, 0x1e00)));
+        assert_eq!(channel_host_page(0, 0), None);
+        assert_eq!(channel_host_page(0, 0x1800), None);
     }
 
     #[test]
