@@ -688,15 +688,22 @@ pub(crate) fn take_fault(g: &mut Ga10xGpu) -> Option<bool> {
         g.scrub.needs_release = false;
         return Some(!g.scrub.client_live);
     }
-    if g.scrub.state == STATE_FAILED
-        && scrub_vas_unretired(g)
-        && ga10x_gsp::now_ns() >= g.scrub.vas_retry_after_ns
-        && release_resources(g)
-    {
-        g.scrub.retire_clean = true;
-        return Some(true);
+    if g.scrub.state == STATE_FAILED && !g.scrub.client_live && !g.scrub.retire_clean {
+        // After a global retry clears `vas_unretired`, bypass the invalidation cooldown so
+        // settlement finishes freeing the retained scrubber backing right away.
+        let ready = !scrub_vas_unretired(g) || ga10x_gsp::now_ns() >= g.scrub.vas_retry_after_ns;
+        if ready && release_resources(g) {
+            g.scrub.retire_clean = true;
+            return Some(true);
+        }
     }
     None
+}
+
+/// Whether the scrubber client has stopped while `SCRUB_VAS` invalidation is still pending,
+/// so RMAPI can keep allocations on checked CPU zeroing without permanently closing CE scrub.
+pub(crate) fn vas_retire_pending(g: &Ga10xGpu) -> bool {
+    g.scrub.state == STATE_FAILED && !g.scrub.client_live && scrub_vas_unretired(g)
 }
 
 pub(crate) fn retired_clean(g: &Ga10xGpu) -> bool {
@@ -953,8 +960,12 @@ mod tests {
     use super::*;
     use core::ffi::c_void;
 
+    #[cfg(test)]
+    static SCRUB_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn quarantined_other_client_vas_does_not_hold_back_scrubber() {
+        let _fixture_guard = SCRUB_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut c_void;
             fn fixture_pci_close(pci: *mut c_void) -> i32;
@@ -1085,15 +1096,20 @@ mod tests {
                 g.scrub.client_live = false;
 
                 // 4. Even after TLB invalidate unstucks, cooldown suppresses immediate
-                // settlement retries; once cooldown expires, take_fault retires SCRUB_VAS
-                // cleanly without draining unrelated clients' quarantined VAS or clearing
-                // `unretired_vas_oom`.
+                // settlement retries; once the fixture clock reaches the deadline, take_fault
+                // retires SCRUB_VAS cleanly without draining unrelated clients' quarantined VAS or
+                // clearing `unretired_vas_oom`.
+                let base_ns = 10_000_000_000u64;
+                let clock = ga10x_gsp::TestClockGuard::set(base_ns);
+                g.scrub.vas_retry_after_ns = base_ns + VAS_RETRY_COOLDOWN_NS;
                 objs::set_test_unretired_vas_oom(g, true);
                 unsafe { fixture_tlb_invalidate_stuck(false) };
+                clock.advance_to(base_ns + VAS_RETRY_COOLDOWN_NS - 1);
                 assert_eq!(take_fault(g), None);
                 assert!(g.scrub.ring.live);
-                g.scrub.vas_retry_after_ns = 0;
+                clock.advance_to(base_ns + VAS_RETRY_COOLDOWN_NS);
                 assert_eq!(take_fault(g), Some(true));
+                drop(clock);
                 assert!(retired_clean(g));
                 assert!(!unclean(g));
                 assert!(!client_may_write(g));
@@ -1236,6 +1252,7 @@ mod tests {
 
     #[test]
     fn checked_zero_vram_distinguishes_stopped_client_from_vas_retirement() {
+        let _fixture_guard = SCRUB_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut c_void;
             fn fixture_pci_close(pci: *mut c_void) -> i32;
@@ -1329,11 +1346,16 @@ mod tests {
                 // 5. Once TLB invalidation recovers and cooldown expires, zero_vram
                 // opportunistically frees the retained ring and clears vas_unretired
                 // while zeroing on CPU.
+                let base_ns = 20_000_000_000u64;
+                let clock = ga10x_gsp::TestClockGuard::set(base_ns);
+                g.scrub.vas_retry_after_ns = base_ns + VAS_RETRY_COOLDOWN_NS;
                 unsafe { fixture_tlb_invalidate_stuck(false) };
+                clock.advance_to(base_ns + VAS_RETRY_COOLDOWN_NS - 1);
                 assert_eq!(zero_vram(g, 0x3000, 0x1000), Ok(()));
                 assert!(g.scrub.vas_unretired);
-                g.scrub.vas_retry_after_ns = 0;
+                clock.advance_to(base_ns + VAS_RETRY_COOLDOWN_NS);
                 assert_eq!(zero_vram(g, 0x3000, 0x1000), Ok(()));
+                drop(clock);
                 assert!(!g.scrub.vas_unretired);
                 assert!(!g.scrub.ring.live);
                 assert!(retired_clean(g));
@@ -1374,6 +1396,44 @@ mod tests {
                 assert!(retire(g));
                 assert!(!g.scrub.ring.live);
                 g.clear_scrub_rc();
+
+                // 7. Global retry clearing `vas_unretired` while backing remains retained lets
+                // the next `take_fault` finish releasing the ring immediately without waiting
+                // for the invalidation retry cooldown.
+                let global_root = 0x5_0000_u64;
+                objs::seed_test_vas(
+                    g,
+                    1,
+                    SCRUB_CLIENT,
+                    SCRUB_DEVICE,
+                    SCRUB_VAS,
+                    global_root,
+                    0x5555,
+                );
+                g.scrub.vas_root = global_root;
+                g.scrub.vas_space_id = 0x5555;
+                g.scrub.vas_unretired = false;
+                g.scrub.client_live = false;
+                g.scrub.chan_live = false;
+                g.scrub.needs_release = false;
+                g.scrub.retire_clean = false;
+                g.scrub.state = STATE_FAILED;
+                g.sys
+                    .alloc_dma_buf(&mut g.scrub.ring, 0x1000)
+                    .expect("alloc test scrub ring 7");
+                let base_ns = 30_000_000_000u64;
+                let clock = ga10x_gsp::TestClockGuard::set(base_ns);
+                unsafe { fixture_tlb_invalidate_stuck(true) };
+                assert!(!release_resources(g));
+                assert!(g.scrub.vas_unretired);
+                unsafe { fixture_tlb_invalidate_stuck(false) };
+                assert!(objs::retry_unretired_vas_scoped(g, global_root, 0x5555));
+                assert!(!g.scrub.vas_unretired);
+                assert!(g.scrub.ring.live);
+                assert_eq!(take_fault(g), Some(true));
+                drop(clock);
+                assert!(!g.scrub.ring.live);
+                assert!(retired_clean(g));
 
                 assert!(g.sys.close());
                 objs::release_all(g);
