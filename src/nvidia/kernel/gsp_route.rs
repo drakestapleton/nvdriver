@@ -11,7 +11,7 @@
 //! client); the controls that are the kernel side's own are answered here; when GSP-RM refuses one, nvdriver's own
 //! answer is used. Frees and file closes are mirrored. All entry points run under the RM API node's lock.
 use crate::ga10x::{self, is_ga10x_ambiguous_staged, Ga10xGpu};
-use crate::ga10x_objects as objs;
+use crate::ga10x_objects::{self as objs, rm_free_confirmed};
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::ga10x_gsp as fw;
@@ -1220,11 +1220,6 @@ fn add(m: Mirror) -> bool {
         set_mirror_hi(idx + 1);
     }
     true
-}
-
-#[inline]
-fn rm_free_confirmed(r: Result<u32, i32>) -> bool {
-    matches!(r, Ok(0 | objs::ST_OBJECT_NOT_FOUND))
 }
 
 /// Records a new GSP-RM object; with the table full it is freed in GSP-RM again and the escape fails.
@@ -6840,6 +6835,12 @@ fn free_memory_users(
     for &gpu in &gpus[..n] {
         let Some(g) = ga10x::get(gpu) else { continue };
         while let Some((chan, tsg)) = objs::channel_using_memory(g, client, object) {
+            if let Some(result) = objs::release_pending_channel(g, client, chan) {
+                if result != Ok(0) {
+                    return Some(status(result));
+                }
+                continue;
+            }
             let r = g.rm_free(client, tsg, chan);
             trace(
                 b"free channel before its memory (channel, memory, status)\0",
