@@ -3623,7 +3623,7 @@ impl Ga10xGpu {
             if sz != 0 {
                 if self.mem.zero_fb {
                     self.sys
-                        .alloc_dma_buf(&mut self.gr_global_dma[slot_idx], sz)?;
+                        .alloc_dma_buf_aligned(&mut self.gr_global_dma[slot_idx], sz, align)?;
                     self.gr_global_pa[id] = self.gr_global_dma[slot_idx].addr();
                 } else {
                     self.gr_global_pa[id] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;

@@ -20,7 +20,7 @@ make -f tests/software-manager/codegen.mk
 RUST_KERNEL_EXTRA_FLAGS=-Cdebuginfo=0 sh tools/test_gpu_arch_codegen.sh
 ```
 
-The module checker still rejects x18 writes, NEON/FP use, memory helper calls and excessive stack frames. A successful build establishes no hardware result.
+With SCS enabled, the module checker reserves x18 and permits only the standard link-register push and pop through it. The checker also rejects NEON/FP use, memory helper calls and excessive stack frames. A successful build establishes no hardware result.
 
 ## Stock-parity version-independent patterns
 

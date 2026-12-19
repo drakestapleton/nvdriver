@@ -546,6 +546,13 @@ impl Ga10xMem {
     /// or orders CPU stores to the coherent `ZERO_FB` system-memory pool before MMIO flushes.
     pub fn drain_bar1_wc(&self) {
         if self.zero_fb {
+            // Match the ARM64 DMA adapter's full-system mb() before MMIO.
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: DSB SY is a barrier with no operands or stack access.
+            unsafe {
+                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            }
+            #[cfg(not(target_arch = "aarch64"))]
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             return;
         }
@@ -2544,6 +2551,11 @@ mod tests {
             heap_limit: 0,
             ..Default::default()
         };
+        // A one-page GR buffer can still require 64 KiB alignment.
+        sys.alloc_dma_buf_aligned(&mut mem.sys_pool, 0x1000, 0x10000).unwrap();
+        assert_eq!(mem.sys_pool.backing.alignment, 0x10000);
+        assert_eq!(mem.sys_pool.addr() & 0xffff, 0);
+        sys.free_dma_buf(&mut mem.sys_pool);
         mem.init_zero_fb_sized(pci, info, true, false, &mut sys, 1 << 20)
             .expect("init_zero_fb");
         assert!(mem.zero_fb);

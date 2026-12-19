@@ -612,11 +612,18 @@ impl SysPool {
 
     #[inline(never)]
     pub fn alloc_dma_buf(&mut self, buf: &mut DmaBuf, bytes: u64) -> Result<(), i32> {
+        self.alloc_dma_buf_aligned(buf, bytes, 0x1000)
+    }
+
+    #[inline(never)]
+    pub fn alloc_dma_buf_aligned(
+        &mut self, buf: &mut DmaBuf, bytes: u64, alignment: u64,
+    ) -> Result<(), i32> {
         if !self.open || bytes == 0 {
             return Err(EINVAL);
         }
         let aligned = fw::align_up(bytes, 0x1000);
-        buf.alloc_into(&mut self.dma, aligned)?;
+        buf.alloc_into_aligned(&mut self.dma, aligned, alignment)?;
         let mut off = 0u64;
         while off < aligned {
             if let Err(e) = buf.write(&mut self.dma, off, &ZERO_PAGE) {
