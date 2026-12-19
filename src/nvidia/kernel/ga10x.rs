@@ -3911,7 +3911,7 @@ impl Ga10xGpu {
             gr_ctx_bytes,
             has_display: !self.display_fused_off(),
         };
-        self.sys.open(self.pci)?;
+        self.sys.open(self.pci, self.host_page_size)?;
         let zero_fb = !self.gsp.is_null()
             && fw::is_zero_fb_family(unsafe { (*self.gsp).fw_family })
             && info.fb_length == 0;
@@ -6092,6 +6092,13 @@ pub(crate) fn quarantine_state(gpu_id: u32) -> u32 {
             }
         })
         .unwrap_or(PM_QUARANTINE_NONE)
+}
+
+pub(crate) fn any_quarantined_gpu(matches: impl Fn(u32) -> bool) -> bool {
+    SLOTS.iter().any(|s| {
+        let gpu = s.gpu_id.load(Ordering::Relaxed);
+        dma_quarantined(gpu) && matches(gpu)
+    })
 }
 
 /// Every GA10x GPU ends (module unload).
