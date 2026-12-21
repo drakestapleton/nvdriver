@@ -1000,7 +1000,7 @@ mod tests {
         crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
             crate::ga10x::with_test_control_gpu(gpu, gsp, || {
                 let g = crate::ga10x::get(gpu).expect("test gpu");
-                g.sys.open(dma_pci).expect("open test syspool");
+                g.sys.open(dma_pci, 0x1000).expect("open test syspool");
 
                 // 1. Quarantine an unrelated client's VA space under a stuck TLB invalidate.
                 objs::seed_test_vas(g, 0, other_client, 0, other_vas, other_root, other_sid);
@@ -1288,7 +1288,7 @@ mod tests {
         crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
             crate::ga10x::with_test_control_gpu(gpu, gsp, || {
                 let g = crate::ga10x::get(gpu).expect("test gpu");
-                g.sys.open(dma_pci).expect("open test syspool");
+                g.sys.open(dma_pci, 0x1000).expect("open test syspool");
 
                 let scrub_root_1 = 0x6_0000_u64;
                 objs::seed_test_vas(

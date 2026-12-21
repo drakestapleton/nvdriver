@@ -19525,6 +19525,7 @@ mod tests {
         drop(_cleanup);
         assert_eq!(mem_mappers_hi(), 0);
         assert_eq!(*mm_pending_count(), 0);
+    }
 
     #[test]
     fn sparse_virtual_free_retains_range_until_tlb_invalidate_succeeds() {
